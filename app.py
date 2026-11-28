@@ -144,6 +144,10 @@ empreendimentos = resp_emp.data or []
 resp_cont = supabase.table("contratos").select("*").execute()
 contratos = resp_cont.data or []
 
+def formatar_rotulo_emp(emp: dict) -> str:
+    codigo = emp.get("numero_transferegov") or "Sem Transferegov"
+    return f"{codigo} - {emp['descricao']}"
+
 def renderizar_carteira():
     if not empreendimentos:
         st.info("Nenhum empreendimento cadastrado ainda.")
@@ -156,7 +160,7 @@ def renderizar_carteira():
         valor_repasse = float(emp["valor_repasse"]) if emp.get("valor_repasse") is not None else 0.0
 
         linhas.append({
-            "Transferegov": emp["numero_transferegov"],
+            "Transferegov": emp.get("numero_transferegov") or "-",
             "UF": emp.get("uf") or "-",
             "Município": emp.get("municipio") or "-",
             "Descrição": emp["descricao"],
@@ -185,9 +189,10 @@ def renderizar_carteira():
     )
 
 if eh_editor:
-    aba_carteira, aba_novo_emp, aba_novo_contrato = st.tabs([
+    aba_carteira, aba_novo_emp, aba_editar_emp, aba_novo_contrato = st.tabs([
         "📊 Carteira Cadastrada",
         "➕ Novo Empreendimento",
+        "✏️ Editar Empreendimento",
         "📄 Vincular Contrato"
     ])
 
@@ -198,7 +203,7 @@ if eh_editor:
         with st.form("form_empreendimento", clear_on_submit=True):
             st.subheader("Dados do Instrumento e Localização")
             c1, c2, c3, c4 = st.columns(4)
-            numero_transferegov = c1.text_input("Nº Transferegov *")
+            numero_transferegov = c1.text_input("Nº Transferegov", placeholder="Opcional (ex: PUC)")
             acao = c2.text_input("Ação")
             po = c3.text_input("PO")
             id_governa = c4.text_input("Id_Governa")
@@ -226,14 +231,14 @@ if eh_editor:
 
             salvar_emp = st.form_submit_button("Salvar Empreendimento", type="primary")
             if salvar_emp:
-                if not numero_transferegov.strip() or not descricao.strip() or not uf or not municipio.strip():
-                    st.warning("Preencha os campos obrigatórios: **Nº Transferegov**, **Descrição**, **UF** e **Município**.")
+                if not descricao.strip() or not uf or not municipio.strip():
+                    st.warning("Preencha os campos obrigatórios: **Descrição**, **UF** e **Município**.")
                 else:
                     repasse_valido = valor_repasse if valor_repasse > 0 else None
                     nivel_calculado = calcular_nivel(modalidade, repasse_valido)
 
                     dados_emp = {
-                        "numero_transferegov": numero_transferegov.strip(),
+                        "numero_transferegov": numero_transferegov.strip() or None,
                         "acao": acao.strip() or None,
                         "po": po.strip() or None,
                         "id_governa": id_governa.strip() or None,
@@ -253,14 +258,90 @@ if eh_editor:
                     st.success(f"Empreendimento cadastrado com sucesso! Classificação: **{nivel_calculado}**.")
                     st.rerun()
 
+    with aba_editar_emp:
+        if not empreendimentos:
+            st.info("Nenhum empreendimento cadastrado para editar.")
+        else:
+            mapa_edicao = {formatar_rotulo_emp(e): e for e in empreendimentos}
+            emp_escolhido_label = st.selectbox(
+                "Selecione o Empreendimento que deseja editar:",
+                list(mapa_edicao.keys())
+            )
+            emp_atual = mapa_edicao[emp_escolhido_label]
+
+            uf_idx = LISTA_UFS.index(emp_atual["uf"]) if emp_atual.get("uf") in LISTA_UFS else None
+            mod_idx = LISTA_MODALIDADES.index(emp_atual["modalidade"]) if emp_atual.get("modalidade") in LISTA_MODALIDADES else 0
+            sit_idx = LISTA_SITUACOES.index(emp_atual["situacao"]) if emp_atual.get("situacao") in LISTA_SITUACOES else 1
+
+            repasse_atual = float(emp_atual["valor_repasse"]) if emp_atual.get("valor_repasse") is not None else 0.0
+            vig_ini_atual = date.fromisoformat(emp_atual["vigencia_inicio"]) if emp_atual.get("vigencia_inicio") else date.today()
+            vig_fim_atual = date.fromisoformat(emp_atual["vigencia_fim"]) if emp_atual.get("vigencia_fim") else date.today()
+            lat_atual = float(emp_atual["latitude"]) if emp_atual.get("latitude") is not None else None
+            lon_atual = float(emp_atual["longitude"]) if emp_atual.get("longitude") is not None else None
+
+            with st.form(f"form_editar_emp_{emp_atual['id']}"):
+                st.subheader("Atualizar Dados do Empreendimento")
+                ec1, ec2, ec3, ec4 = st.columns(4)
+                ed_transferegov = ec1.text_input("Nº Transferegov", value=emp_atual.get("numero_transferegov") or "")
+                ed_acao = ec2.text_input("Ação", value=emp_atual.get("acao") or "")
+                ed_po = ec3.text_input("PO", value=emp_atual.get("po") or "")
+                ed_id_governa = ec4.text_input("Id_Governa", value=emp_atual.get("id_governa") or "")
+
+                ed_descricao = st.text_input("Descrição do Empreendimento *", value=emp_atual.get("descricao") or "")
+
+                eloc1, eloc2, eloc3, eloc4 = st.columns([1, 2, 2, 2])
+                ed_uf = eloc1.selectbox("UF *", LISTA_UFS, index=uf_idx, placeholder="UF")
+                ed_municipio = eloc2.text_input("Município *", value=emp_atual.get("municipio") or "")
+                ed_modalidade = eloc3.selectbox("Modalidade *", LISTA_MODALIDADES, index=mod_idx)
+                ed_situacao = eloc4.selectbox("Situação *", LISTA_SITUACOES, index=sit_idx)
+
+                ed1, ed2, ed3, ed4, ed5 = st.columns(5)
+                ed_valor_repasse = ed1.number_input(
+                    "Valor de Repasse (R$)",
+                    min_value=0.0,
+                    value=repasse_atual,
+                    step=1000.0,
+                    format="%.2f"
+                )
+                ed_vig_inicio = ed2.date_input("Início da Vigência", value=vig_ini_atual, format="DD/MM/YYYY")
+                ed_vig_fim = ed3.date_input("Término da Vigência", value=vig_fim_atual, format="DD/MM/YYYY")
+                ed_latitude = ed4.number_input("Latitude (Decimal)", value=lat_atual, format="%.6f")
+                ed_longitude = ed5.number_input("Longitude (Decimal)", value=lon_atual, format="%.6f")
+
+                atualizar_emp = st.form_submit_button("Salvar Alterações", type="primary")
+                if atualizar_emp:
+                    if not ed_descricao.strip() or not ed_uf or not ed_municipio.strip():
+                        st.warning("Preencha os campos obrigatórios: **Descrição**, **UF** e **Município**.")
+                    else:
+                        repasse_valido = ed_valor_repasse if ed_valor_repasse > 0 else None
+                        nivel_calculado = calcular_nivel(ed_modalidade, repasse_valido)
+
+                        dados_atualizados = {
+                            "numero_transferegov": ed_transferegov.strip() or None,
+                            "acao": ed_acao.strip() or None,
+                            "po": ed_po.strip() or None,
+                            "id_governa": ed_id_governa.strip() or None,
+                            "descricao": ed_descricao.strip(),
+                            "uf": ed_uf,
+                            "municipio": ed_municipio.strip(),
+                            "modalidade": ed_modalidade,
+                            "situacao": ed_situacao,
+                            "valor_repasse": repasse_valido,
+                            "nivel": nivel_calculado,
+                            "vigencia_inicio": ed_vig_inicio.isoformat(),
+                            "vigencia_fim": ed_vig_fim.isoformat(),
+                            "latitude": ed_latitude,
+                            "longitude": ed_longitude
+                        }
+                        supabase.table("empreendimentos").update(dados_atualizados).eq("id", emp_atual["id"]).execute()
+                        st.success(f"Empreendimento atualizado com sucesso! Nível: **{nivel_calculado}**.")
+                        st.rerun()
+
     with aba_novo_contrato:
         if not empreendimentos:
             st.info("Cadastre primeiro um empreendimento para vincular contratos.")
         else:
-            opcoes_emp = {
-                f"{e['numero_transferegov']} - {e['descricao']}": e["id"]
-                for e in empreendimentos
-            }
+            opcoes_emp = {formatar_rotulo_emp(e): e["id"] for e in empreendimentos}
             with st.form("form_contrato", clear_on_submit=True):
                 st.subheader("Adicionar Contrato ao Instrumento")
                 emp_selecionado = st.selectbox("Selecione o Empreendimento *", list(opcoes_emp.keys()))
