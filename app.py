@@ -8,6 +8,7 @@ from regras_negocio import (
     LISTA_SITUACOES,
     calcular_nivel
 )
+from modulo_medicoes import renderizar_modulo_medicoes
 
 st.set_page_config(
     page_title="PMO Infraestrutura | Gestão de Obras",
@@ -128,21 +129,30 @@ with st.sidebar:
     else:
         st.info("Perfil: 👁️ Somente Consulta")
 
-    st.radio("Navegação", ["📋 Empreendimentos & Contratos"], label_visibility="collapsed")
+    pagina = st.radio(
+        "Navegação",
+        ["📋 Empreendimentos & Contratos", "📐 Metas, Submetas & Medições"],
+        label_visibility="collapsed"
+    )
     st.divider()
     if st.button("Sair (Logout)", use_container_width=True):
         supabase.auth.sign_out()
         st.session_state.clear()
         st.rerun()
 
-# Painel Principal
-st.title("📋 Carteira de Empreendimentos")
-
+# Carregamento base de Empreendimentos e Contratos
 resp_emp = supabase.table("empreendimentos").select("*").order("created_at", desc=True).execute()
 empreendimentos = resp_emp.data or []
 
 resp_cont = supabase.table("contratos").select("*").execute()
 contratos = resp_cont.data or []
+
+if pagina == "📐 Metas, Submetas & Medições":
+    renderizar_modulo_medicoes(supabase, empreendimentos, contratos, eh_editor)
+    st.stop()
+
+# Painel Principal: Empreendimentos & Contratos
+st.title("📋 Carteira de Empreendimentos")
 
 def formatar_rotulo_emp(emp: dict) -> str:
     codigo = emp.get("numero_transferegov") or "Sem Transferegov"
