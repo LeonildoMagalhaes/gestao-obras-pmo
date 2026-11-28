@@ -2,6 +2,12 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 from supabase import create_client, Client
+from regras_negocio import (
+    LISTA_UFS,
+    LISTA_MODALIDADES,
+    LISTA_SITUACOES,
+    calcular_nivel
+)
 
 st.set_page_config(
     page_title="PMO Infraestrutura | Gestão de Obras",
@@ -147,24 +153,33 @@ def renderizar_carteira():
     for emp in empreendimentos:
         contratos_emp = [c for c in contratos if c["empreendimento_id"] == emp["id"]]
         valor_global = sum(float(c["valor_contrato"]) for c in contratos_emp)
+        valor_repasse = float(emp["valor_repasse"]) if emp.get("valor_repasse") is not None else 0.0
+
         linhas.append({
             "Transferegov": emp["numero_transferegov"],
+            "UF": emp.get("uf") or "-",
+            "Município": emp.get("municipio") or "-",
             "Descrição": emp["descricao"],
+            "Modalidade": emp.get("modalidade") or "-",
+            "Nível": emp.get("nivel") or "-",
+            "Situação": emp.get("situacao") or "-",
             "Ação / PO": f"{emp.get('acao') or '-'} / {emp.get('po') or '-'}",
             "Id_Governa": emp.get("id_governa") or "-",
             "Vigência": f"{emp.get('vigencia_inicio') or '?'} a {emp.get('vigencia_fim') or '?'}",
+            "Valor Repasse (R$)": valor_repasse,
             "Qtd. Contratos": len(contratos_emp),
             "Valor Global (R$)": valor_global
         })
 
     df_carteira = pd.DataFrame(linhas)
     total_fmt = f"R$ {df_carteira['Valor Global (R$)'].sum():,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    st.metric("Valor Total da Carteira", total_fmt)
+    st.metric("Valor Total da Carteira (Contratado)", total_fmt)
     st.dataframe(
         df_carteira,
         use_container_width=True,
         hide_index=True,
         column_config={
+            "Valor Repasse (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
             "Valor Global (R$)": st.column_config.NumberColumn(format="R$ %.2f")
         }
     )
@@ -190,30 +205,52 @@ if eh_editor:
 
             descricao = st.text_input("Descrição do Empreendimento *")
 
-            d1, d2, d3, d4 = st.columns(4)
-            vigencia_inicio = d1.date_input("Início da Vigência", value=date.today(), format="DD/MM/YYYY")
-            vigencia_fim = d2.date_input("Término da Vigência", value=date.today(), format="DD/MM/YYYY")
-            latitude = d3.number_input("Latitude (Decimal)", value=None, format="%.6f", placeholder="Ex: -12.971111")
-            longitude = d4.number_input("Longitude (Decimal)", value=None, format="%.6f", placeholder="Ex: -38.510833")
+            loc1, loc2, loc3, loc4 = st.columns([1, 2, 2, 2])
+            uf = loc1.selectbox("UF *", LISTA_UFS, index=None, placeholder="UF")
+            municipio = loc2.text_input("Município *")
+            modalidade = loc3.selectbox("Modalidade *", LISTA_MODALIDADES)
+            situacao = loc4.selectbox("Situação *", LISTA_SITUACOES, index=1)
+
+            d1, d2, d3, d4, d5 = st.columns(5)
+            valor_repasse = d1.number_input(
+                "Valor de Repasse (R$)",
+                min_value=0.0,
+                step=1000.0,
+                format="%.2f",
+                help="Define automaticamente o Nível nos Termos de Compromisso (Portaria Conjunta nº 32/2024)."
+            )
+            vigencia_inicio = d2.date_input("Início da Vigência", value=date.today(), format="DD/MM/YYYY")
+            vigencia_fim = d3.date_input("Término da Vigência", value=date.today(), format="DD/MM/YYYY")
+            latitude = d4.number_input("Latitude (Decimal)", value=None, format="%.6f", placeholder="Ex: -12.971111")
+            longitude = d5.number_input("Longitude (Decimal)", value=None, format="%.6f", placeholder="Ex: -38.510833")
 
             salvar_emp = st.form_submit_button("Salvar Empreendimento", type="primary")
             if salvar_emp:
-                if not numero_transferegov.strip() or not descricao.strip():
-                    st.warning("Preencha pelo menos o **Nº Transferegov** e a **Descrição**.")
+                if not numero_transferegov.strip() or not descricao.strip() or not uf or not municipio.strip():
+                    st.warning("Preencha os campos obrigatórios: **Nº Transferegov**, **Descrição**, **UF** e **Município**.")
                 else:
+                    repasse_valido = valor_repasse if valor_repasse > 0 else None
+                    nivel_calculado = calcular_nivel(modalidade, repasse_valido)
+
                     dados_emp = {
                         "numero_transferegov": numero_transferegov.strip(),
                         "acao": acao.strip() or None,
                         "po": po.strip() or None,
                         "id_governa": id_governa.strip() or None,
                         "descricao": descricao.strip(),
+                        "uf": uf,
+                        "municipio": municipio.strip(),
+                        "modalidade": modalidade,
+                        "situacao": situacao,
+                        "valor_repasse": repasse_valido,
+                        "nivel": nivel_calculado,
                         "vigencia_inicio": vigencia_inicio.isoformat(),
                         "vigencia_fim": vigencia_fim.isoformat(),
                         "latitude": latitude,
                         "longitude": longitude
                     }
                     supabase.table("empreendimentos").insert(dados_emp).execute()
-                    st.success("Empreendimento cadastrado com sucesso!")
+                    st.success(f"Empreendimento cadastrado com sucesso! Classificação: **{nivel_calculado}**.")
                     st.rerun()
 
     with aba_novo_contrato:
