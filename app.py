@@ -1,5 +1,4 @@
 from datetime import date
-import pandas as pd
 import streamlit as st
 from supabase import create_client, Client
 from regras_negocio import (
@@ -8,6 +7,7 @@ from regras_negocio import (
     LISTA_SITUACOES,
     calcular_nivel
 )
+from modulo_carteira import renderizar_carteira_e_mapa
 from modulo_medicoes import renderizar_modulo_medicoes
 from modulo_graficos import renderizar_modulo_graficos
 
@@ -167,56 +167,16 @@ def formatar_rotulo_emp(emp: dict) -> str:
     codigo = emp.get("numero_transferegov") or "Sem Transferegov"
     return f"{codigo} - {emp['descricao']}"
 
-def renderizar_carteira():
-    if not empreendimentos:
-        st.info("Nenhum empreendimento cadastrado ainda.")
-        return
-
-    linhas = []
-    for emp in empreendimentos:
-        contratos_emp = [c for c in contratos if c["empreendimento_id"] == emp["id"]]
-        valor_global = sum(float(c["valor_contrato"]) for c in contratos_emp)
-        valor_repasse = float(emp["valor_repasse"]) if emp.get("valor_repasse") is not None else 0.0
-
-        linhas.append({
-            "Transferegov": emp.get("numero_transferegov") or "-",
-            "UF": emp.get("uf") or "-",
-            "Município": emp.get("municipio") or "-",
-            "Descrição": emp["descricao"],
-            "Modalidade": emp.get("modalidade") or "-",
-            "Nível": emp.get("nivel") or "-",
-            "Situação": emp.get("situacao") or "-",
-            "Ação / PO": f"{emp.get('acao') or '-'} / {emp.get('po') or '-'}",
-            "Id_Governa": emp.get("id_governa") or "-",
-            "Vigência": f"{emp.get('vigencia_inicio') or '?'} a {emp.get('vigencia_fim') or '?'}",
-            "Valor Repasse (R$)": valor_repasse,
-            "Qtd. Contratos": len(contratos_emp),
-            "Valor Global (R$)": valor_global
-        })
-
-    df_carteira = pd.DataFrame(linhas)
-    total_fmt = f"R$ {df_carteira['Valor Global (R$)'].sum():,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    st.metric("Valor Total da Carteira (Contratado)", total_fmt)
-    st.dataframe(
-        df_carteira,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Valor Repasse (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
-            "Valor Global (R$)": st.column_config.NumberColumn(format="R$ %.2f")
-        }
-    )
-
 if eh_editor:
     aba_carteira, aba_novo_emp, aba_editar_emp, aba_novo_contrato = st.tabs([
-        "📊 Carteira Cadastrada",
+        "📊 Carteira & Mapa",
         "➕ Novo Empreendimento",
         "✏️ Editar Empreendimento",
         "📄 Vincular Contrato"
     ])
 
     with aba_carteira:
-        renderizar_carteira()
+        renderizar_carteira_e_mapa(supabase, empreendimentos, contratos)
 
     with aba_novo_emp:
         with st.form("form_empreendimento", clear_on_submit=True):
@@ -384,4 +344,4 @@ if eh_editor:
                         st.success("Contrato vinculado! O Valor Global do empreendimento foi atualizado.")
                         st.rerun()
 else:
-    renderizar_carteira()
+    renderizar_carteira_e_mapa(supabase, empreendimentos, contratos)
