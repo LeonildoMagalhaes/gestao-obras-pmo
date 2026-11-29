@@ -9,6 +9,7 @@ from regras_negocio import (
     calcular_nivel
 )
 from modulo_medicoes import renderizar_modulo_medicoes
+from modulo_graficos import renderizar_modulo_graficos
 
 st.set_page_config(
     page_title="PMO Infraestrutura | Gestão de Obras",
@@ -131,7 +132,11 @@ with st.sidebar:
 
     pagina = st.radio(
         "Navegação",
-        ["📋 Empreendimentos & Contratos", "📐 Metas, Submetas & Medições"],
+        [
+            "📋 Empreendimentos & Contratos",
+            "📐 Metas, Submetas & Medições",
+            "📈 Curva S & Cronograma (Gantt)"
+        ],
         label_visibility="collapsed"
     )
     st.divider()
@@ -149,6 +154,10 @@ contratos = resp_cont.data or []
 
 if pagina == "📐 Metas, Submetas & Medições":
     renderizar_modulo_medicoes(supabase, empreendimentos, contratos, eh_editor)
+    st.stop()
+
+if pagina == "📈 Curva S & Cronograma (Gantt)":
+    renderizar_modulo_graficos(supabase, empreendimentos, contratos)
     st.stop()
 
 # Painel Principal: Empreendimentos & Contratos
