@@ -10,6 +10,7 @@ from regras_negocio import (
 from modulo_carteira import renderizar_carteira_e_mapa
 from modulo_medicoes import renderizar_modulo_medicoes
 from modulo_graficos import renderizar_modulo_graficos
+from modulo_usuarios import renderizar_modulo_usuarios
 
 st.set_page_config(
     page_title="PMO Infraestrutura | Gestão de Obras",
@@ -130,13 +131,17 @@ with st.sidebar:
     else:
         st.info("Perfil: 👁️ Somente Consulta")
 
+    opcoes_menu = [
+        "📋 Empreendimentos & Contratos",
+        "📐 Metas, Submetas & Medições",
+        "📈 Curva S & Cronograma (Gantt)"
+    ]
+    if eh_editor:
+        opcoes_menu.append("👥 Gestão de Usuários")
+
     pagina = st.radio(
         "Navegação",
-        [
-            "📋 Empreendimentos & Contratos",
-            "📐 Metas, Submetas & Medições",
-            "📈 Curva S & Cronograma (Gantt)"
-        ],
+        opcoes_menu,
         label_visibility="collapsed"
     )
     st.divider()
@@ -144,6 +149,10 @@ with st.sidebar:
         supabase.auth.sign_out()
         st.session_state.clear()
         st.rerun()
+
+if pagina == "👥 Gestão de Usuários" and eh_editor:
+    renderizar_modulo_usuarios(supabase, st.session_state.get("usuario_email", ""))
+    st.stop()
 
 # Carregamento base de Empreendimentos e Contratos
 resp_emp = supabase.table("empreendimentos").select("*").order("created_at", desc=True).execute()
