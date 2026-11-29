@@ -2,6 +2,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from supabase import Client
+from regras_negocio import LISTA_UFS, LISTA_MODALIDADES, LISTA_SITUACOES
 
 
 def _fmt_moeda(valor: float) -> str:
@@ -16,6 +17,18 @@ def renderizar_carteira_e_mapa(
     if not empreendimentos:
         st.info("Nenhum empreendimento cadastrado ainda.")
         return
+
+    # Evita corte com "..." nos cartões de valores na casa dos milhões
+    st.markdown(
+        """
+        <style>
+        [data-testid="stMetricValue"] {
+            font-size: 1.55rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
     # Busca metas e boletins para consolidar o executado na carteira
     todas_metas = supabase.table("metas").select("id, contrato_id").execute().data or []
@@ -39,12 +52,12 @@ def renderizar_carteira_e_mapa(
 
         linhas.append({
             "Transferegov": emp.get("numero_transferegov") or "-",
-            "UF": emp.get("uf") or "-",
+            "UF": emp.get("uf") or "Não informado",
             "Município": emp.get("municipio") or "-",
             "Descrição": emp["descricao"],
-            "Modalidade": emp.get("modalidade") or "-",
-            "Nível": emp.get("nivel") or "-",
-            "Situação": emp.get("situacao") or "-",
+            "Modalidade": emp.get("modalidade") or "Não informado",
+            "Nível": emp.get("nivel") or "Não informado",
+            "Situação": emp.get("situacao") or "Não informado",
             "Ação / PO": f"{emp.get('acao') or '-'} / {emp.get('po') or '-'}",
             "Id_Governa": emp.get("id_governa") or "-",
             "Vigência": f"{emp.get('vigencia_inicio') or '?'} a {emp.get('vigencia_fim') or '?'}",
@@ -64,10 +77,12 @@ def renderizar_carteira_e_mapa(
     # =========================================================================
     with st.expander("🔍 Filtros da Carteira", expanded=True):
         f1, f2, f3, f4 = st.columns([1, 2, 2, 1.5])
-        ufs_disp = sorted([u for u in df_base["UF"].unique() if u != "-"])
-        mods_disp = sorted([m for m in df_base["Modalidade"].unique() if m != "-"])
-        sits_disp = sorted([s for s in df_base["Situação"].unique() if s != "-"])
-        niveis_disp = sorted([n for n in df_base["Nível"].unique() if n != "-"])
+
+        ufs_disp = list(dict.fromkeys(LISTA_UFS + sorted(df_base["UF"].unique())))
+        mods_disp = list(dict.fromkeys(LISTA_MODALIDADES + sorted(df_base["Modalidade"].unique())))
+        sits_disp = list(dict.fromkeys(LISTA_SITUACOES + sorted(df_base["Situação"].unique())))
+        niveis_padrao = ["Nível I", "Nível II", "Nível III", "Nível IV", "Não se aplica"]
+        niveis_disp = list(dict.fromkeys(niveis_padrao + sorted(df_base["Nível"].unique())))
 
         sel_uf = f1.multiselect("UF", ufs_disp, placeholder="Todas")
         sel_mod = f2.multiselect("Modalidade", mods_disp, placeholder="Todas")
