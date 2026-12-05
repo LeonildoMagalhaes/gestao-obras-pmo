@@ -3,32 +3,71 @@ import streamlit as st
 from supabase import create_client, Client
 
 
-def renderizar_modulo_usuarios(supabase: Client, email_logado: str):
+_LABELS_PERFIL = {
+    "master": "👑 Master (Administração Total)",
+    "editor": "✏️ Editor (Obras Atribuídas)",
+    "consulta": "👁️ Somente Consulta",
+}
+
+
+def renderizar_modulo_usuarios(
+    supabase: Client,
+    email_logado: str,
+    empreendimentos: list[dict] | None = None
+):
     st.title("👥 Gestão de Usuários e Permissões")
-    st.caption("Área restrita a usuários com perfil **Edição Completa (`editor`)**.")
+    st.caption("Área restrita ao perfil **Administrador Geral (`master`)**.")
 
     resp_perfis = supabase.table("perfis").select("*").order("nome").execute()
     perfis = resp_perfis.data or []
 
+    if empreendimentos is None:
+        resp_emp = (
+            supabase.table("empreendimentos")
+            .select("id, numero_transferegov, descricao")
+            .order("descricao")
+            .execute()
+        )
+        empreendimentos = resp_emp.data or []
+
+    mapa_id_para_label = {
+        e["id"]: f"{e.get('numero_transferegov') or 'S/Nº'} - {e['descricao']}"
+        for e in empreendimentos
+    }
+    mapa_label_para_id = {v: k for k, v in mapa_id_para_label.items()}
+    todas_opcoes_emp = list(mapa_label_para_id.keys())
+
     aba_lista, aba_novo, aba_permissoes = st.tabs([
         "📋 Usuários Cadastrados",
         "➕ Cadastrar Novo Usuário",
-        "🔐 Alterar Perfil de Acesso"
+        "🔐 Gerenciar Perfis e Obras"
     ])
 
     with aba_lista:
         if not perfis:
             st.info("Nenhum perfil encontrado.")
         else:
-            df_usuarios = pd.DataFrame([
-                {
+            linhas_usr = []
+            for p in perfis:
+                perf = p.get("perfil") or "consulta"
+                ids_perm = p.get("empreendimentos_permitidos") or []
+
+                if perf == "master":
+                    escopo_txt = "Todos os empreendimentos (irrestrito)"
+                elif perf == "consulta":
+                    escopo_txt = "Somente visualização (carteira global)"
+                else:
+                    nomes_obras = [mapa_id_para_label[eid] for eid in ids_perm if eid in mapa_id_para_label]
+                    escopo_txt = " | ".join(nomes_obras) if nomes_obras else "Nenhuma obra vinculada (pode cadastrar novas)"
+
+                linhas_usr.append({
                     "Nome": p.get("nome") or "-",
                     "E-mail": p.get("email") or "-",
-                    "Perfil": "✏️ Edição Completa (editor)" if p.get("perfil") == "editor" else "👁️ Somente Consulta (consulta)"
-                }
-                for p in perfis
-            ])
-            st.dataframe(df_usuarios, use_container_width=True, hide_index=True)
+                    "Perfil": _LABELS_PERFIL.get(perf, perf),
+                    "Permissão de Edição": escopo_txt,
+                })
+
+            st.dataframe(pd.DataFrame(linhas_usr), use_container_width=True, hide_index=True)
 
     with aba_novo:
         with st.form("form_novo_usuario", clear_on_submit=True):
@@ -45,8 +84,14 @@ def renderizar_modulo_usuarios(supabase: Client, email_logado: str):
             )
             novo_perfil = c4.selectbox(
                 "Nível de Acesso *",
-                ["consulta", "editor"],
-                format_func=lambda x: "👁️ Somente Consulta (consulta)" if x == "consulta" else "✏️ Edição Completa (editor)"
+                ["consulta", "editor", "master"],
+                format_func=lambda x: _LABELS_PERFIL.get(x, x)
+            )
+
+            emp_selecionados_novo = st.multiselect(
+                "Empreendimentos autorizados para edição (aplicável ao perfil Editor):",
+                options=todas_opcoes_emp,
+                help="Perfis Master já editam toda a carteira; perfis Consulta apenas visualizam."
             )
 
             criar_usuario = st.form_submit_button("Cadastrar Usuário", type="primary")
@@ -58,7 +103,6 @@ def renderizar_modulo_usuarios(supabase: Client, email_logado: str):
                     st.warning("Já existe um usuário cadastrado com este e-mail.")
                 else:
                     try:
-                        # Cliente temporário isolado para não derrubar a sessão do administrador atual
                         cliente_temp = create_client(
                             st.secrets["SUPABASE_URL"],
                             st.secrets["SUPABASE_KEY"]
@@ -68,38 +112,72 @@ def renderizar_modulo_usuarios(supabase: Client, email_logado: str):
                             "password": senha_inicial
                         })
 
+                        ids_novos = (
+                            [mapa_label_para_id[lbl] for lbl in emp_selecionados_novo]
+                            if novo_perfil == "editor"
+                            else []
+                        )
+
                         supabase.table("perfis").insert({
                             "nome": novo_nome.strip(),
                             "email": email_limpo,
-                            "perfil": novo_perfil
+                            "perfil": novo_perfil,
+                            "empreendimentos_permitidos": ids_novos
                         }).execute()
 
-                        st.success(f"Usuário **{novo_nome.strip()}** cadastrado com perfil **{novo_perfil}**!")
+                        st.success(f"Usuário **{novo_nome.strip()}** cadastrado como **{_LABELS_PERFIL[novo_perfil]}**!")
                         st.rerun()
                     except Exception as e:
                         st.error(f"Erro ao cadastrar usuário: {e}")
 
     with aba_permissoes:
-        outros_perfis = [p for p in perfis if (p.get("email") or "").lower() != email_logado.lower()]
-        if not outros_perfis:
-            st.info("Não há outros usuários cadastrados para alterar permissões.")
+        if not perfis:
+            st.info("Nenhum usuário cadastrado.")
         else:
-            opcoes_usr = {f"{p['nome']} ({p['email']}) — Atual: {p['perfil']}": p for p in outros_perfis}
-            with st.form("form_alterar_perfil"):
-                st.subheader("Promover ou Restringir Acesso")
-                usr_label = st.selectbox("Selecione o Usuário:", list(opcoes_usr.keys()))
-                usr_sel = opcoes_usr[usr_label]
+            opcoes_usr = {
+                f"{p['nome']} ({p['email']}) — {_LABELS_PERFIL.get(p.get('perfil'), p.get('perfil'))}": p
+                for p in perfis
+            }
+            usr_label = st.selectbox("Selecione o Usuário:", list(opcoes_usr.keys()), key="sel_usr_gerenciar")
+            usr_sel = opcoes_usr[usr_label]
+            eh_proprio_master = (usr_sel.get("email") or "").lower() == email_logado.lower()
 
-                idx_atual = 1 if usr_sel.get("perfil") == "editor" else 0
+            niveis_disponiveis = ["master"] if eh_proprio_master else ["consulta", "editor", "master"]
+            perfil_atual = usr_sel.get("perfil") if usr_sel.get("perfil") in niveis_disponiveis else niveis_disponiveis[0]
+
+            ids_atuais = usr_sel.get("empreendimentos_permitidos") or []
+            labels_atuais = [mapa_id_para_label[eid] for eid in ids_atuais if eid in mapa_id_para_label]
+
+            with st.form(f"form_alterar_perfil_{usr_sel['email']}"):
+                st.subheader(f"Configurar Acesso: {usr_sel['nome']}")
+                if eh_proprio_master:
+                    st.info("Você está visualizando o seu próprio perfil **Master** (não pode ser rebaixado por aqui).")
+
                 perfil_dest = st.selectbox(
-                    "Novo Perfil:",
-                    ["consulta", "editor"],
-                    index=idx_atual,
-                    format_func=lambda x: "👁️ Somente Consulta (consulta)" if x == "consulta" else "✏️ Edição Completa (editor)"
+                    "Nível de Acesso:",
+                    niveis_disponiveis,
+                    index=niveis_disponiveis.index(perfil_atual),
+                    format_func=lambda x: _LABELS_PERFIL.get(x, x)
                 )
 
-                salvar_perm = st.form_submit_button("Atualizar Permissão", type="primary")
+                emp_dest_labels = st.multiselect(
+                    "Empreendimentos autorizados para edição (para perfil Editor):",
+                    options=todas_opcoes_emp,
+                    default=labels_atuais,
+                    help="Selecione todas as obras que este editor pode alterar. Novas obras criadas por ele serão adicionadas aqui automaticamente."
+                )
+
+                salvar_perm = st.form_submit_button("Salvar Alterações de Acesso", type="primary")
                 if salvar_perm:
-                    supabase.table("perfis").update({"perfil": perfil_dest}).eq("email", usr_sel["email"]).execute()
-                    st.success(f"Perfil de **{usr_sel['nome']}** atualizado para **{perfil_dest}**.")
+                    ids_dest = (
+                        [mapa_label_para_id[lbl] for lbl in emp_dest_labels]
+                        if perfil_dest == "editor"
+                        else []
+                    )
+                    supabase.table("perfis").update({
+                        "perfil": perfil_dest,
+                        "empreendimentos_permitidos": ids_dest
+                    }).eq("email", usr_sel["email"]).execute()
+
+                    st.success(f"Permissões de **{usr_sel['nome']}** atualizadas com sucesso!")
                     st.rerun()
