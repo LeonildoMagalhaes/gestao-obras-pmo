@@ -166,22 +166,30 @@ if pagina == "📐 Metas, Submetas & Medições":
     st.stop()
 
 if pagina == "📈 Curva S & Cronograma (Gantt)":
-    renderizar_modulo_graficos(supabase, empreendimentos, contratos)
+    renderizar_modulo_graficos(supabase, empreendimentos, contratos, eh_editor)
     st.stop()
 
 # Painel Principal: Empreendimentos & Contratos
 st.title("📋 Carteira de Empreendimentos")
 
+def _fmt_moeda_local(valor: float) -> str:
+    return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
 def formatar_rotulo_emp(emp: dict) -> str:
     codigo = emp.get("numero_transferegov") or "Sem Transferegov"
     return f"{codigo} - {emp['descricao']}"
 
+def formatar_rotulo_contrato(c: dict) -> str:
+    num = c.get("numero_contrato") or "Sem número"
+    return f"{c.get('tipo_contrato') or 'Contrato'} | Nº {num} ({_fmt_moeda_local(float(c['valor_contrato']))})"
+
 if eh_editor:
-    aba_carteira, aba_novo_emp, aba_editar_emp, aba_novo_contrato = st.tabs([
+    aba_carteira, aba_novo_emp, aba_editar_emp, aba_novo_contrato, aba_editar_contrato = st.tabs([
         "📊 Carteira & Mapa",
         "➕ Novo Empreendimento",
         "✏️ Editar Empreendimento",
-        "📄 Vincular Contrato"
+        "📄 Vincular Contrato",
+        "📝 Editar Contrato"
     ])
 
     with aba_carteira:
@@ -352,5 +360,83 @@ if eh_editor:
                         supabase.table("contratos").insert(dados_cont).execute()
                         st.success("Contrato vinculado! O Valor Global do empreendimento foi atualizado.")
                         st.rerun()
+
+    with aba_editar_contrato:
+        if not empreendimentos:
+            st.info("Nenhum empreendimento cadastrado.")
+        else:
+            mapa_emp_cont = {formatar_rotulo_emp(e): e for e in empreendimentos}
+            emp_cont_label = st.selectbox(
+                "1. Selecione o Empreendimento:",
+                list(mapa_emp_cont.keys()),
+                key="sel_emp_editar_contrato"
+            )
+            emp_sel_cont = mapa_emp_cont[emp_cont_label]
+            contratos_do_emp = [c for c in contratos if c["empreendimento_id"] == emp_sel_cont["id"]]
+
+            if not contratos_do_emp:
+                st.warning("Este empreendimento ainda não possui contratos vinculados.")
+            else:
+                mapa_contratos = {formatar_rotulo_contrato(c): c for c in contratos_do_emp}
+                cont_label = st.selectbox(
+                    "2. Selecione o Contrato Vinculado para Editar:",
+                    list(mapa_contratos.keys()),
+                    key=f"sel_cont_editar_{emp_sel_cont['id']}"
+                )
+                cont_atual = mapa_contratos[cont_label]
+
+                metas_cont = (
+                    supabase.table("metas")
+                    .select("valor_meta")
+                    .eq("contrato_id", cont_atual["id"])
+                    .execute()
+                    .data or []
+                )
+                soma_metas_cont = sum(float(m["valor_meta"]) for m in metas_cont)
+
+                if soma_metas_cont > 0:
+                    st.caption(
+                        f"Soma atual das metas cadastradas neste contrato: **{_fmt_moeda_local(soma_metas_cont)}**"
+                    )
+
+                tipos_contrato = ["Execução", "Supervisão", "Gerenciamento", "Projeto", "Outro"]
+                tipo_atual = cont_atual.get("tipo_contrato")
+                if tipo_atual and tipo_atual not in tipos_contrato:
+                    tipos_contrato.append(tipo_atual)
+                idx_tipo = tipos_contrato.index(tipo_atual) if tipo_atual in tipos_contrato else 0
+
+                with st.form(f"form_editar_contrato_{cont_atual['id']}"):
+                    st.subheader("Atualizar Dados do Contrato (Aditivos / Correções)")
+                    ecc1, ecc2, ecc3 = st.columns(3)
+                    ed_tipo_contrato = ecc1.selectbox("Tipo de Contrato *", tipos_contrato, index=idx_tipo)
+                    ed_numero_contrato = ecc2.text_input(
+                        "Número do Contrato",
+                        value=cont_atual.get("numero_contrato") or ""
+                    )
+                    ed_valor_contrato = ecc3.number_input(
+                        "Valor do Contrato (R$) *",
+                        min_value=0.0,
+                        value=float(cont_atual["valor_contrato"]),
+                        step=1000.0,
+                        format="%.2f"
+                    )
+
+                    salvar_edicao_cont = st.form_submit_button("Salvar Alterações do Contrato", type="primary")
+                    if salvar_edicao_cont:
+                        if ed_valor_contrato <= 0:
+                            st.warning("Informe um valor de contrato maior que zero.")
+                        elif ed_valor_contrato < soma_metas_cont:
+                            st.error(
+                                f"O valor do contrato ({_fmt_moeda_local(ed_valor_contrato)}) não pode ser inferior "
+                                f"à soma das metas já vinculadas a ele ({_fmt_moeda_local(soma_metas_cont)})."
+                            )
+                        else:
+                            supabase.table("contratos").update({
+                                "tipo_contrato": ed_tipo_contrato,
+                                "numero_contrato": ed_numero_contrato.strip() or None,
+                                "valor_contrato": ed_valor_contrato
+                            }).eq("id", cont_atual["id"]).execute()
+                            st.success("Contrato atualizado com sucesso!")
+                            st.rerun()
 else:
     renderizar_carteira_e_mapa(supabase, empreendimentos, contratos)

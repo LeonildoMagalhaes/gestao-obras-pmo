@@ -10,10 +10,40 @@ def _fmt_moeda(valor: float) -> str:
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def _distribuir_por_ano(ini: date, fim: date, valor: float) -> dict[int, float]:
+    if fim < ini:
+        fim = ini
+    total_dias = (fim - ini).days + 1
+    por_ano: dict[int, float] = {}
+    for ano in range(ini.year, fim.year + 1):
+        inicio_ano = max(ini, date(ano, 1, 1))
+        fim_ano = min(fim, date(ano, 12, 31))
+        dias_no_ano = (fim_ano - inicio_ano).days + 1
+        if dias_no_ano > 0:
+            por_ano[ano] = valor * (dias_no_ano / total_dias)
+    return por_ano
+
+
+def _obter_distribuicao_item(item: dict, campo_valor: str) -> tuple[dict[int, float], bool]:
+    ini = date.fromisoformat(item["data_inicio"])
+    fim = date.fromisoformat(item["data_fim"])
+    valor = float(item[campo_valor])
+    dist_salva = item.get("distribuicao_anual")
+
+    if isinstance(dist_salva, dict) and len(dist_salva) > 0:
+        por_ano = {int(k): float(v) for k, v in dist_salva.items()}
+        for ano in range(ini.year, fim.year + 1):
+            por_ano.setdefault(ano, 0.0)
+        return por_ano, True
+
+    return _distribuir_por_ano(ini, fim, valor), False
+
+
 def renderizar_modulo_graficos(
     supabase: Client,
     empreendimentos: list[dict],
-    contratos: list[dict]
+    contratos: list[dict],
+    eh_editor: bool = False
 ):
     st.title("📈 Curva S & Cronograma (Gantt)")
 
@@ -61,10 +91,96 @@ def renderizar_modulo_graficos(
     k2.metric("Linha de Base (Metas)", _fmt_moeda(total_planejado))
     k3.metric("Execução Acumulada", _fmt_moeda(total_medido), f"{perc_exec:.2f}% da linha de base")
 
+    # Prepara estrutura hierárquica e distribuições anuais (editadas ou lineares)
+    estrutura_metas = []
+    itens_folha_planejados = []
+    itens_editaveis = []
+    anos_presentes: set[int] = set()
+    totais_obra_por_ano: dict[int, float] = {}
+
+    for m in metas_emp:
+        ini_m = date.fromisoformat(m["data_inicio"])
+        fim_m = date.fromisoformat(m["data_fim"])
+        val_m = float(m["valor_meta"])
+        cod_m = m.get("codigo_meta") or "M"
+        rotulo_m = f"[{cod_m}] {m['descricao']}"
+
+        subs_m = [s for s in submetas_emp if s.get("meta_id") == m["id"]]
+        sub_registros = []
+        por_ano_m: dict[int, float] = {}
+
+        if subs_m:
+            for s in subs_m:
+                ini_s = date.fromisoformat(s["data_inicio"])
+                fim_s = date.fromisoformat(s["data_fim"])
+                val_s = float(s["valor_submeta"])
+                cod_s = s.get("codigo_submeta") or "S"
+                rotulo_s = f"[{cod_m} ↳ {cod_s}] {s['descricao']}"
+
+                por_ano_s, custom_s = _obter_distribuicao_item(s, "valor_submeta")
+                for ano, v_ano in por_ano_s.items():
+                    por_ano_m[ano] = por_ano_m.get(ano, 0.0) + v_ano
+
+                sub_registros.append({
+                    "dados": s,
+                    "inicio": ini_s,
+                    "fim": fim_s,
+                    "valor": val_s,
+                    "por_ano": por_ano_s,
+                    "custom": custom_s
+                })
+                itens_folha_planejados.append({
+                    "inicio": ini_s,
+                    "fim": fim_s,
+                    "valor": val_s,
+                    "por_ano": por_ano_s
+                })
+                itens_editaveis.append({
+                    "tipo": "submeta",
+                    "id": s["id"],
+                    "rotulo": rotulo_s,
+                    "periodo": f"{ini_s.strftime('%d/%m/%Y')} a {fim_s.strftime('%d/%m/%Y')}",
+                    "valor": val_s,
+                    "por_ano": por_ano_s,
+                    "custom": custom_s
+                })
+        else:
+            por_ano_m, custom_m = _obter_distribuicao_item(m, "valor_meta")
+            itens_folha_planejados.append({
+                "inicio": ini_m,
+                "fim": fim_m,
+                "valor": val_m,
+                "por_ano": por_ano_m
+            })
+            itens_editaveis.append({
+                "tipo": "meta",
+                "id": m["id"],
+                "rotulo": rotulo_m,
+                "periodo": f"{ini_m.strftime('%d/%m/%Y')} a {fim_m.strftime('%d/%m/%Y')}",
+                "valor": val_m,
+                "por_ano": por_ano_m,
+                "custom": custom_m
+            })
+
+        for ano, v_ano in por_ano_m.items():
+            anos_presentes.add(ano)
+            totais_obra_por_ano[ano] = totais_obra_por_ano.get(ano, 0.0) + v_ano
+
+        estrutura_metas.append({
+            "dados": m,
+            "inicio": ini_m,
+            "fim": fim_m,
+            "valor": val_m,
+            "por_ano": por_ano_m,
+            "submetas": sub_registros
+        })
+
+    anos_ordenados = sorted(anos_presentes)
+
     st.divider()
 
     # =========================================================================
-    # SEÇÃO 1: CURVA S (PLANEJADO X REALIZADO)
+    # SEÇÃO 1: CURVA S (SINCRONIZADA COM O CRONOGRAMA ANUAL)
     # =========================================================================
     st.subheader("1. Curva S — Evolução Físico-Financeira")
     modo_curva = st.radio(
@@ -73,36 +189,24 @@ def renderizar_modulo_graficos(
         horizontal=True
     )
 
-    # Usa submetas quando existirem para evitar dupla contagem com a meta pai
-    itens_planejados = []
-    for m in metas_emp:
-        subs = [s for s in submetas_emp if s.get("meta_id") == m["id"]]
-        if subs:
-            for s in subs:
-                itens_planejados.append({
-                    "inicio": date.fromisoformat(s["data_inicio"]),
-                    "fim": date.fromisoformat(s["data_fim"]),
-                    "valor": float(s["valor_submeta"])
-                })
-        else:
-            itens_planejados.append({
-                "inicio": date.fromisoformat(m["data_inicio"]),
-                "fim": date.fromisoformat(m["data_fim"]),
-                "valor": float(m["valor_meta"])
-            })
-
-    # Distribuição linear diária agregada por mês (AAAA-MM)
     registros_plan = []
-    for item in itens_planejados:
+    for item in itens_folha_planejados:
         ini, fim = item["inicio"], item["fim"]
-        dias = max((fim - ini).days + 1, 1)
-        valor_diario = item["valor"] / dias
-        for d in range(dias):
-            dia_corrente = ini + timedelta(days=d)
-            registros_plan.append({
-                "mes": dia_corrente.strftime("%Y-%m"),
-                "planejado_mes": valor_diario
-            })
+        for ano, val_ano in item["por_ano"].items():
+            if val_ano <= 0:
+                continue
+            ini_ano = max(ini, date(ano, 1, 1))
+            fim_ano = min(fim, date(ano, 12, 31))
+            if fim_ano < ini_ano:
+                ini_ano, fim_ano = ini, fim
+            dias_ano = max((fim_ano - ini_ano).days + 1, 1)
+            valor_diario = val_ano / dias_ano
+            for d in range(dias_ano):
+                dia_corrente = ini_ano + timedelta(days=d)
+                registros_plan.append({
+                    "mes": dia_corrente.strftime("%Y-%m"),
+                    "planejado_mes": valor_diario
+                })
 
     df_plan = (
         pd.DataFrame(registros_plan).groupby("mes", as_index=False)["planejado_mes"].sum()
@@ -133,7 +237,6 @@ def renderizar_modulo_graficos(
     df_curva["plan_acum_rs"] = df_curva["planejado_mes"].cumsum()
     df_curva["plan_acum_perc"] = (df_curva["plan_acum_rs"] / base_calculo) * 100
 
-    # Interrompe a linha realizada após o último mês com boletim registrado
     if registros_real:
         ultimo_mes_bm = max(r["mes"] for r in registros_real)
         real_acum_rs = df_curva["realizado_mes"].cumsum()
@@ -225,20 +328,24 @@ def renderizar_modulo_graficos(
     st.divider()
 
     # =========================================================================
-    # SEÇÃO 2: CRONOGRAMA DE GANTT (METAS E SUBMETAS)
+    # SEÇÃO 2: CRONOGRAMA DE GANTT PLURIANUAL (METAS E SUBMETAS)
     # =========================================================================
-    st.subheader("2. Cronograma Físico (Gantt)")
+    st.subheader("2. Cronograma Físico-Financeiro (Gantt Plurianual)")
 
     linhas_gantt = []
-    for m in metas_emp:
+    for item_m in estrutura_metas:
+        m = item_m["dados"]
+        ini_m, fim_m, val_m = item_m["inicio"], item_m["fim"], item_m["valor"]
+        por_ano_m = item_m["por_ano"]
+
         bms_m = [b for b in bms_emp if b.get("meta_id") == m["id"]]
         medido_m = sum(float(b["valor_medido"]) for b in bms_m)
-        val_m = float(m["valor_meta"])
         perc_m = (medido_m / val_m * 100) if val_m > 0 else 0.0
-
-        ini_m = date.fromisoformat(m["data_inicio"])
-        fim_m = date.fromisoformat(m["data_fim"])
         fim_m_vis = fim_m + timedelta(days=1) if fim_m == ini_m else fim_m
+
+        resumo_anual_m = " | ".join(
+            f"{ano}: {_fmt_moeda(por_ano_m.get(ano, 0.0))}" for ano in anos_ordenados if por_ano_m.get(ano, 0.0) > 0
+        ) or "-"
 
         cod_m = m.get("codigo_meta") or "M"
         linhas_gantt.append({
@@ -250,19 +357,25 @@ def renderizar_modulo_graficos(
             "Tipo": "Meta",
             "Valor Planejado": _fmt_moeda(val_m),
             "Valor Medido": _fmt_moeda(medido_m),
-            "Execução": f"{perc_m:.2f}%"
+            "Execução": f"{perc_m:.2f}%",
+            "Previsão Anual": resumo_anual_m,
+            "_val_total": val_m,
+            "_por_ano": por_ano_m
         })
 
-        subs_m = [s for s in submetas_emp if s.get("meta_id") == m["id"]]
-        for s in subs_m:
+        for item_s in item_m["submetas"]:
+            s = item_s["dados"]
+            ini_s, fim_s, val_s = item_s["inicio"], item_s["fim"], item_s["valor"]
+            por_ano_s = item_s["por_ano"]
+
             bms_s = [b for b in bms_emp if b.get("submeta_id") == s["id"]]
             medido_s = sum(float(b["valor_medido"]) for b in bms_s)
-            val_s = float(s["valor_submeta"])
             perc_s = (medido_s / val_s * 100) if val_s > 0 else 0.0
-
-            ini_s = date.fromisoformat(s["data_inicio"])
-            fim_s = date.fromisoformat(s["data_fim"])
             fim_s_vis = fim_s + timedelta(days=1) if fim_s == ini_s else fim_s
+
+            resumo_anual_s = " | ".join(
+                f"{ano}: {_fmt_moeda(por_ano_s.get(ano, 0.0))}" for ano in anos_ordenados if por_ano_s.get(ano, 0.0) > 0
+            ) or "-"
 
             cod_s = s.get("codigo_submeta") or "S"
             linhas_gantt.append({
@@ -274,7 +387,10 @@ def renderizar_modulo_graficos(
                 "Tipo": "Submeta",
                 "Valor Planejado": _fmt_moeda(val_s),
                 "Valor Medido": _fmt_moeda(medido_s),
-                "Execução": f"{perc_s:.2f}%"
+                "Execução": f"{perc_s:.2f}%",
+                "Previsão Anual": resumo_anual_s,
+                "_val_total": val_s,
+                "_por_ano": por_ano_s
             })
 
     df_gantt = pd.DataFrame(linhas_gantt)
@@ -291,12 +407,15 @@ def renderizar_modulo_graficos(
         hover_data={
             "Início": False,
             "Término": False,
+            "_val_total": False,
+            "_por_ano": False,
             "Tipo": True,
             "Data Início": True,
             "Data Término": True,
             "Valor Planejado": True,
             "Valor Medido": True,
-            "Execução": True
+            "Execução": True,
+            "Previsão Anual": True
         }
     )
     fig_gantt.update_yaxes(autorange="reversed", title_text="")
@@ -308,3 +427,151 @@ def renderizar_modulo_graficos(
         height=altura_gantt
     )
     st.plotly_chart(fig_gantt, use_container_width=True)
+
+    # Quadro Resumo Plurianual
+    if anos_ordenados:
+        st.markdown("#### 📅 Quadro de Previsão Financeira Anual (Planejamento Plurianual)")
+        cols_anos = st.columns(len(anos_ordenados))
+        for idx, ano in enumerate(anos_ordenados):
+            val_ano = totais_obra_por_ano.get(ano, 0.0)
+            perc_ano = (val_ano / total_planejado * 100) if total_planejado > 0 else 0.0
+            cols_anos[idx].metric(
+                f"Previsto {ano}",
+                _fmt_moeda(val_ano),
+                f"{perc_ano:.1f}% do total"
+            )
+
+        linhas_plurianual = []
+        for item in linhas_gantt:
+            linha_p = {
+                "Atividade": item["Atividade"],
+                "Período": f"{item['Data Início']} a {item['Data Término']}",
+                "Total Planejado (R$)": item["_val_total"]
+            }
+            for ano in anos_ordenados:
+                linha_p[f"{ano} (R$)"] = item["_por_ano"].get(ano, 0.0)
+            linhas_plurianual.append(linha_p)
+
+        linha_total = {
+            "Atividade": "TOTAL GERAL DA OBRA (METAS)",
+            "Período": "-",
+            "Total Planejado (R$)": total_planejado
+        }
+        for ano in anos_ordenados:
+            linha_total[f"{ano} (R$)"] = totais_obra_por_ano.get(ano, 0.0)
+        linhas_plurianual.append(linha_total)
+
+        df_plurianual = pd.DataFrame(linhas_plurianual)
+        config_cols_pluri = {
+            "Total Planejado (R$)": st.column_config.NumberColumn(format="R$ %.2f")
+        }
+        for ano in anos_ordenados:
+            config_cols_pluri[f"{ano} (R$)"] = st.column_config.NumberColumn(format="R$ %.2f")
+
+        st.dataframe(
+            df_plurianual,
+            use_container_width=True,
+            hide_index=True,
+            column_config=config_cols_pluri
+        )
+
+        # =====================================================================
+        # SEÇÃO 3: EDIÇÃO DOS VALORES ANUAIS (CRONOGRAMA DA PROPOSTA VENCEDORA)
+        # =====================================================================
+        if eh_editor and itens_editaveis:
+            with st.expander("✏️ Ajustar Valores Anuais (Cronograma Físico-Financeiro da Proposta Vencedora)", expanded=False):
+                st.caption(
+                    "Edite diretamente as colunas de cada ano para refletir os desembolsos exatos da proposta vencedora. "
+                    "A soma dos anos de cada linha deve coincidir com o **Total Planejado (R$)**."
+                )
+
+                linhas_editor = []
+                for it in itens_editaveis:
+                    row_ed = {
+                        "Item": it["rotulo"],
+                        "Período": it["periodo"],
+                        "Total Planejado (R$)": round(it["valor"], 2)
+                    }
+                    for ano in anos_ordenados:
+                        row_ed[f"{ano} (R$)"] = round(it["por_ano"].get(ano, 0.0), 2)
+                    linhas_editor.append(row_ed)
+
+                df_editor = pd.DataFrame(linhas_editor)
+                col_cfg_editor = {
+                    "Item": st.column_config.TextColumn(disabled=True),
+                    "Período": st.column_config.TextColumn(disabled=True),
+                    "Total Planejado (R$)": st.column_config.NumberColumn(format="R$ %.2f", disabled=True)
+                }
+                for ano in anos_ordenados:
+                    col_cfg_editor[f"{ano} (R$)"] = st.column_config.NumberColumn(
+                        format="%.2f",
+                        min_value=0.0,
+                        step=100.0
+                    )
+
+                df_editado = st.data_editor(
+                    df_editor,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=col_cfg_editor,
+                    key=f"editor_plurianual_{emp_atual['id']}"
+                )
+
+                col_b1, col_b2 = st.columns([2, 1])
+                if col_b1.button("💾 Salvar Valores da Proposta Vencedora", type="primary", use_container_width=True):
+                    erros_validacao = []
+                    updates_metas = []
+                    updates_submetas = []
+
+                    for idx, row in df_editado.iterrows():
+                        info = itens_editaveis[idx]
+                        esperado = info["valor"]
+                        dist_nova = {}
+                        soma_linha = 0.0
+
+                        for ano in anos_ordenados:
+                            val_raw = row[f"{ano} (R$)"]
+                            v = float(val_raw) if pd.notna(val_raw) else 0.0
+                            dist_nova[str(ano)] = round(v, 2)
+                            soma_linha += v
+
+                        if abs(soma_linha - esperado) > 0.05:
+                            diff = soma_linha - esperado
+                            erros_validacao.append(
+                                f"**{info['rotulo']}**: soma anual ({_fmt_moeda(soma_linha)}) "
+                                f"difere do Total Planejado ({_fmt_moeda(esperado)}) em {_fmt_moeda(diff)}."
+                            )
+                        else:
+                            if info["tipo"] == "meta":
+                                updates_metas.append((info["id"], dist_nova))
+                            else:
+                                updates_submetas.append((info["id"], dist_nova))
+
+                    if erros_validacao:
+                        for err in erros_validacao:
+                            st.error(err)
+                    else:
+                        try:
+                            for m_id, dist_json in updates_metas:
+                                supabase.table("metas").update({"distribuicao_anual": dist_json}).eq("id", m_id).execute()
+                            for s_id, dist_json in updates_submetas:
+                                supabase.table("submetas").update({"distribuicao_anual": dist_json}).eq("id", s_id).execute()
+                            st.success("Cronograma plurianual da proposta vencedora salvo! Gantt e Curva S atualizados.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(
+                                f"Erro ao salvar no banco. Verifique se executou o comando SQL de criação da coluna "
+                                f"`distribuicao_anual` no Supabase. Detalhe: {e}"
+                            )
+
+                if col_b2.button("🔄 Restaurar Rateio Linear", use_container_width=True):
+                    try:
+                        for it in itens_editaveis:
+                            if it["tipo"] == "meta":
+                                supabase.table("metas").update({"distribuicao_anual": None}).eq("id", it["id"]).execute()
+                            else:
+                                supabase.table("submetas").update({"distribuicao_anual": None}).eq("id", it["id"]).execute()
+                        st.success("Rateio linear automático restaurado.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Erro ao restaurar: {e}")
