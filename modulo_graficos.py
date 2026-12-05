@@ -39,12 +39,7 @@ def _obter_distribuicao_item(item: dict, campo_valor: str) -> tuple[dict[int, fl
     return _distribuir_por_ano(ini, fim, valor), False
 
 
-def renderizar_modulo_graficos(
-    supabase: Client,
-    empreendimentos: list[dict],
-    contratos: list[dict],
-    eh_editor: bool = False
-):
+def renderizar_modulo_graficos(supabase, empreendimentos, contratos, perfil_usuario="consulta", empreendimentos_permitidos=None, usuario_email=""):
     st.title("📈 Curva S & Cronograma (Gantt)")
 
     if not empreendimentos:
