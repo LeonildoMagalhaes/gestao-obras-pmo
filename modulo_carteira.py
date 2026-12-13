@@ -188,6 +188,41 @@ def renderizar_carteira_e_mapa(
             height=430,
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1)
         )
+        _estilos_mapa = {
+            "Mapa Limpo (Destaque)": "carto-positron",
+            "Tema Escuro": "carto-darkmatter",
+            "Ruas (OpenStreetMap)": "open-street-map"
+        }
+        _estilo_sel = st.radio("Estilo do Mapa:", list(_estilos_mapa.keys()), horizontal=True, key="radio_estilo_mapa_emp")
+        _mapa_style_val = _estilos_mapa[_estilo_sel]
+        if getattr(fig_mapa.layout, "mapbox", None) and fig_mapa.layout.mapbox.style:
+            fig_mapa.update_layout(mapbox_style=_mapa_style_val)
+        else:
+            fig_mapa.update_layout(map_style=_mapa_style_val)
+        _all_lat, _all_lon = [], []
+        for _tr in fig_mapa.data:
+            _all_lat.extend(list(_tr.lat or []))
+            _all_lon.extend(list(_tr.lon or []))
+            _st_nome = str(_tr.name or "").lower()
+            if "exec" in _st_nome:
+                _cor_pin = "#FF5722"
+            elif "conclu" in _st_nome or "entreg" in _st_nome:
+                _cor_pin = "#00C853"
+            elif "paralis" in _st_nome or "suspen" in _st_nome:
+                _cor_pin = "#D50000"
+            elif "licit" in _st_nome or "planej" in _st_nome or "proj" in _st_nome:
+                _cor_pin = "#AA00FF"
+            else:
+                _cor_pin = "#FF9100"
+            _tr.update(marker=dict(size=16, opacity=1.0, color=_cor_pin))
+        if _all_lat:
+            _halo_cls = type(fig_mapa.data[0])
+            _halo_tr = _halo_cls(
+                lat=_all_lat, lon=_all_lon, mode="markers",
+                marker=dict(size=22, color="#FFFFFF", opacity=0.95),
+                hoverinfo="skip", showlegend=False
+            )
+            fig_mapa.data = (_halo_tr,) + fig_mapa.data
         st.plotly_chart(fig_mapa, use_container_width=True)
         st.caption(f"Exibindo **{len(df_geo)}** de **{total_obras}** empreendimento(s) com coordenadas geográficas.")
 
