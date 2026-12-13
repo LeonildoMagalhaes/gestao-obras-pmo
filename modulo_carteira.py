@@ -222,7 +222,9 @@ def renderizar_carteira_e_mapa(
                 marker=dict(size=22, color="#FFFFFF", opacity=0.95),
                 hoverinfo="skip", showlegend=False
             )
-            fig_mapa.data = (_halo_tr,) + fig_mapa.data
+            _traces_orig = [_t.to_plotly_json() for _t in fig_mapa.data]
+            fig_mapa.data = ()
+            fig_mapa.add_traces([_halo_tr] + _traces_orig)
         st.plotly_chart(fig_mapa, use_container_width=True)
         st.caption(f"Exibindo **{len(df_geo)}** de **{total_obras}** empreendimento(s) com coordenadas geográficas.")
 
