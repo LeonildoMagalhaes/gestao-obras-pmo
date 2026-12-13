@@ -473,6 +473,11 @@ def renderizar_modulo_graficos(supabase, empreendimentos, contratos, perfil_usua
         # =====================================================================
         # SEÇÃO 3: EDIÇÃO DOS VALORES ANUAIS (CRONOGRAMA DA PROPOSTA VENCEDORA)
         # =====================================================================
+        _emp_obj = locals().get("emp_atual") or locals().get("emp_sel") or {}
+        _set_perm = set(empreendimentos_permitidos or [])
+        eh_editor = (perfil_usuario == "master") or (
+            perfil_usuario == "editor" and _emp_obj.get("id") in _set_perm
+        )
         if eh_editor and itens_editaveis:
             with st.expander("✏️ Ajustar Valores Anuais (Cronograma Físico-Financeiro da Proposta Vencedora)", expanded=False):
                 st.caption(
