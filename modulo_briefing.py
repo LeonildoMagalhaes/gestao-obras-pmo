@@ -424,7 +424,6 @@ def _gerar_pdf_briefing(
         pdf.set_font("Helvetica", "", 8)
         with pdf.table(
             col_widths=(28, 30, 52, 42, 38),
-            headings_style=None,
             borders_layout="ALL",
             line_height=4.8,
             padding=1.5,
