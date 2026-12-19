@@ -11,7 +11,7 @@ def _fmt_moeda(valor: float) -> str:
 def _fmt_qtd(valor: float | None, unidade: str | None = None) -> str:
     if valor is None or float(valor) <= 0:
         return "-"
-    num_fmt = f"{float(valor):,.4f}".rstrip("0").rstrip(",").replace(",", "X").replace(".", ",").replace("X", ".")
+    num_fmt = f"{float(valor):,.4f}".rstrip("0").rstrip(".").replace(",", "X").replace(".", ",").replace("X", ".")
     return f"{num_fmt} {unidade}".strip() if unidade else num_fmt
 
 
@@ -403,6 +403,150 @@ def renderizar_modulo_medicoes(
                         }).execute()
                         st.success(f"Boletim **{numero_bm.strip()}** registrado ({percentual_calc:.2f}% do item)!")
                         st.rerun()
+
+                if bms_emp:
+                    st.divider()
+                    st.subheader("Editar ou Excluir Lançamento de BM")
+                    st.caption("Altere ou remova apenas o lançamento específico do boletim (sem excluir a meta ou submeta da EAP).")
+
+                    _mapa_m_ger = {m["id"]: m for m in metas_emp}
+                    _mapa_s_ger = {s["id"]: s for s in submetas_emp}
+
+                    def _rotulo_bm(b: dict) -> str:
+                        _m_obj = _mapa_m_ger.get(b.get("meta_id"), {})
+                        _s_obj = _mapa_s_ger.get(b.get("submeta_id")) if b.get("submeta_id") else None
+                        if _s_obj:
+                            _cod = _s_obj.get("codigo_submeta") or "Submeta"
+                            _desc = _s_obj.get("descricao", "")
+                        else:
+                            _cod = _m_obj.get("codigo_meta") or "Meta"
+                            _desc = _m_obj.get("descricao", "")
+                        _desc_curta = (_desc[:36] + "...") if len(_desc) > 39 else _desc
+                        _unid = (_s_obj or _m_obj).get("unidade") or ""
+                        _qtd_txt = _fmt_qtd(b.get("quantidade_medida"), _unid)
+                        _val_txt = _fmt_moeda(float(b.get("valor_medido") or 0.0))
+                        _id_curto = str(b.get("id", ""))[:8]
+                        return f"{b.get('numero_bm') or 'S/N'} | {_cod} - {_desc_curta} | {_qtd_txt} | {_val_txt} | {b.get('periodo_inicio')} a {b.get('periodo_fim')} [#{_id_curto}]"
+
+                    _bms_validos = [b for b in bms_emp if b.get("id")]
+                    _nums_bm_disp = ["Todos"] + sorted({str(b.get("numero_bm") or "S/N") for b in _bms_validos})
+                    _filtro_num_bm = st.selectbox("Filtrar por Nº do BM:", _nums_bm_disp, key="filtro_ger_bm_num")
+                    _bms_filtrados = _bms_validos if _filtro_num_bm == "Todos" else [
+                        b for b in _bms_validos if str(b.get("numero_bm") or "S/N") == _filtro_num_bm
+                    ]
+
+                    if not _bms_filtrados:
+                        st.info("Nenhum lançamento encontrado para este filtro.")
+                    else:
+                        _opcoes_bm_ger = {_rotulo_bm(b): b for b in _bms_filtrados}
+                        _bm_sel = _opcoes_bm_ger[
+                            st.selectbox("Selecione o lançamento:", list(_opcoes_bm_ger.keys()), key="sel_bm_gerenciar")
+                        ]
+                        _bm_id = _bm_sel["id"]
+                        _eh_sub_ger = bool(_bm_sel.get("submeta_id"))
+                        _item_ger = (_mapa_s_ger.get(_bm_sel.get("submeta_id")) if _eh_sub_ger else _mapa_m_ger.get(_bm_sel.get("meta_id"))) or {}
+
+                        _val_ref_ger = float(_item_ger.get("valor_submeta" if _eh_sub_ger else "valor_meta") or 0.0)
+                        _outros_bms = [b for b in bms_emp if b.get("id") != _bm_id]
+                        _med_outros = (
+                            _medido_submeta(_item_ger["id"], _outros_bms)
+                            if (_eh_sub_ger and _item_ger.get("id"))
+                            else (_medido_meta(_item_ger["id"], _outros_bms) if _item_ger.get("id") else 0.0)
+                        )
+                        _teto_bm_ed = max(_val_ref_ger - _med_outros, 0.0)
+                        _qtd_plan_ger = float(_item_ger.get("quantidade") or 0.0)
+                        _pu_ger = float(_item_ger.get("preco_unitario") or 0.0)
+                        _unid_ger = _item_ger.get("unidade") or ""
+                        _tem_unit_ger = (_qtd_plan_ger > 0 and _pu_ger > 0)
+
+                        _acao_bm = st.radio(
+                            "Ação desejada:",
+                            ["✏️ Editar lançamento", "🗑️ Excluir lançamento"],
+                            horizontal=True,
+                            key=f"radio_acao_bm_{_bm_id}"
+                        )
+
+                        if _acao_bm == "✏️ Editar lançamento":
+                            st.caption(
+                                f"Valor vigente do item: **{_fmt_moeda(_val_ref_ger)}** | "
+                                f"Medido em outros BMs: **{_fmt_moeda(_med_outros)}** | "
+                                f"Teto permitido para este lançamento: **{_fmt_moeda(_teto_bm_ed)}**"
+                            )
+                            _modo_ed_bm = "Por Valor Financeiro (R$)"
+                            if _tem_unit_ger:
+                                _modo_ed_bm = st.radio(
+                                    "Forma de ajuste:",
+                                    ["Por Quantidade Medida", "Por Valor Financeiro (R$)"],
+                                    horizontal=True,
+                                    key=f"radio_modo_ed_bm_{_bm_id}"
+                                )
+
+                            _ec1, _ec2, _ec3, _ec4 = st.columns(4)
+                            _ed_num_bm = _ec1.text_input("Nº do Boletim (BM) *", value=str(_bm_sel.get("numero_bm") or ""), key=f"ed_bm_num_{_bm_id}")
+
+                            if _tem_unit_ger and _modo_ed_bm == "Por Quantidade Medida":
+                                _qtd_atual_bm = max(float(_bm_sel.get("quantidade_medida") or (float(_bm_sel.get("valor_medido") or 0.0) / _pu_ger)), 0.0)
+                                _ed_qtd_bm = _ec2.number_input(
+                                    f"Qtd. Medida ({_unid_ger or 'un'}) *",
+                                    min_value=0.0,
+                                    value=_qtd_atual_bm,
+                                    step=1.0,
+                                    format="%.4f",
+                                    key=f"ed_bm_qtd_{_bm_id}"
+                                )
+                                _ed_val_bm = round(_ed_qtd_bm * _pu_ger, 2)
+                                st.caption(f"Valor recalculado: **{_fmt_moeda(_ed_val_bm)}** (Preço Unit.: {_fmt_moeda(_pu_ger)})")
+                            else:
+                                _ed_val_bm = _ec2.number_input(
+                                    "Valor Medido (R$) *",
+                                    min_value=0.0,
+                                    value=max(float(_bm_sel.get("valor_medido") or 0.0), 0.0),
+                                    step=1000.0,
+                                    format="%.2f",
+                                    key=f"ed_bm_val_{_bm_id}"
+                                )
+                                _ed_qtd_bm = round(_ed_val_bm / _pu_ger, 4) if (_tem_unit_ger and _ed_val_bm > 0) else None
+
+                            _ini_def = date.fromisoformat(str(_bm_sel["periodo_inicio"])[:10]) if _bm_sel.get("periodo_inicio") else date.today()
+                            _fim_def = date.fromisoformat(str(_bm_sel["periodo_fim"])[:10]) if _bm_sel.get("periodo_fim") else date.today()
+                            _ed_ini_bm = _ec3.date_input("Início do Período *", value=_ini_def, format="DD/MM/YYYY", key=f"ed_bm_ini_{_bm_id}")
+                            _ed_fim_bm = _ec4.date_input("Fim do Período *", value=_fim_def, format="DD/MM/YYYY", key=f"ed_bm_fim_{_bm_id}")
+
+                            if st.button("Salvar Alterações do Lançamento", type="primary", key=f"btn_salvar_ed_bm_{_bm_id}"):
+                                if not _ed_num_bm.strip() or _ed_val_bm <= 0:
+                                    st.warning("Informe o **Nº do Boletim** e uma quantidade/valor maior que zero.")
+                                elif _ed_fim_bm < _ed_ini_bm:
+                                    st.warning("O **Fim do Período** não pode ser anterior ao **Início**.")
+                                elif _val_ref_ger > 0 and _ed_val_bm > _teto_bm_ed + 0.01:
+                                    st.error(f"O valor ultrapassa o teto disponível do item ({_fmt_moeda(_teto_bm_ed)}).")
+                                else:
+                                    _perc_novo = round((_ed_val_bm / _val_ref_ger) * 100, 4) if _val_ref_ger > 0 else 0.0
+                                    supabase.table("boletins_medicao").update({
+                                        "numero_bm": _ed_num_bm.strip(),
+                                        "periodo_inicio": _ed_ini_bm.isoformat(),
+                                        "periodo_fim": _ed_fim_bm.isoformat(),
+                                        "quantidade_medida": round(_ed_qtd_bm, 4) if (_ed_qtd_bm and _ed_qtd_bm > 0) else None,
+                                        "valor_medido": _ed_val_bm,
+                                        "percentual_executado": _perc_novo,
+                                        "atualizado_por": usuario_email
+                                    }).eq("id", _bm_id).execute()
+                                    st.success(f"Lançamento do boletim **{_ed_num_bm.strip()}** atualizado ({_perc_novo:.2f}% do item)!")
+                                    st.rerun()
+
+                        else:
+                            st.warning(
+                                f"Esta ação removerá **apenas** este lançamento do boletim "
+                                f"(**{_bm_sel.get('numero_bm')}** — {_fmt_moeda(float(_bm_sel.get('valor_medido') or 0.0))}). "
+                                f"A meta/submeta na EAP e os demais lançamentos serão preservados."
+                            )
+                            _conf_del = st.checkbox(
+                                "Confirmo que desejo excluir definitivamente este lançamento de medição.",
+                                key=f"chk_del_bm_{_bm_id}"
+                            )
+                            if st.button("🗑️ Excluir Lançamento Selecionado", type="primary", disabled=not _conf_del, key=f"btn_del_bm_{_bm_id}"):
+                                supabase.table("boletins_medicao").delete().eq("id", _bm_id).execute()
+                                st.success("Lançamento excluído com sucesso! Os saldos, gráficos e o briefing já foram recalculados.")
+                                st.rerun()
 
         with aba_editar:
             if not metas_emp:
