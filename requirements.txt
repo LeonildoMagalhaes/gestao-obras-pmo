@@ -7,3 +7,4 @@ streamlit-folium
 supabase
 fpdf2
 python-docx
+matplotlib

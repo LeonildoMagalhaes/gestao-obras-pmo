@@ -1,5 +1,7 @@
 from datetime import date
+import re
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from supabase import Client
 
@@ -13,6 +15,237 @@ def _fmt_qtd(valor: float | None, unidade: str | None = None) -> str:
         return "-"
     num_fmt = f"{float(valor):,.4f}".rstrip("0").rstrip(".").replace(",", "X").replace(".", ",").replace("X", ".")
     return f"{num_fmt} {unidade}".strip() if unidade else num_fmt
+
+
+def _fmt_data_br(iso_str: str | None) -> str:
+    if not iso_str:
+        return "-"
+    try:
+        return date.fromisoformat(str(iso_str)[:10]).strftime("%d/%m/%Y")
+    except ValueError:
+        return str(iso_str)
+
+
+def _fmt_perc(valor: float) -> str:
+    return f"{valor:,.2f}%".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _fmt_moeda_curta(valor: float) -> str:
+    sinal = "-" if valor < 0 else ""
+    v = abs(float(valor))
+    if v >= 1_000_000:
+        num = f"{v / 1_000_000:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"{sinal}R$ {num} mi"
+    if v >= 1_000:
+        num = f"{v / 1_000:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"{sinal}R$ {num} mil"
+    return _fmt_moeda(valor)
+
+
+def _normalizar_numero_bm(valor) -> str:
+    txt = re.sub(r"\s+", " ", str(valor or "").strip()).upper()
+    return txt or "S/N"
+
+
+def consolidar_bms_por_contrato(
+    contratos_emp: list[dict],
+    metas_emp: list[dict],
+    submetas_emp: list[dict],
+    bms_emp: list[dict],
+) -> list[dict]:
+    """Agrupa e totaliza boletins de medicao por (contrato_id, numero_bm)."""
+    mapa_contratos = {c["id"]: c for c in contratos_emp if c.get("id")}
+    mapa_metas = {m["id"]: m for m in metas_emp if m.get("id")}
+    mapa_subs = {s["id"]: s for s in submetas_emp if s.get("id")}
+
+    agrupado: dict[str, dict[str, list[dict]]] = {}
+    for b in bms_emp:
+        m_obj = mapa_metas.get(b.get("meta_id"))
+        if m_obj is None and b.get("submeta_id"):
+            s_obj = mapa_subs.get(b.get("submeta_id"))
+            if s_obj:
+                m_obj = mapa_metas.get(s_obj.get("meta_id"))
+        cid = m_obj.get("contrato_id") if m_obj else None
+        if not cid or cid not in mapa_contratos:
+            cid = "__sem_contrato__"
+        num_norm = _normalizar_numero_bm(b.get("numero_bm"))
+        agrupado.setdefault(cid, {}).setdefault(num_norm, []).append(b)
+
+    ordem_contratos = [c["id"] for c in contratos_emp if c.get("id")]
+    if "__sem_contrato__" in agrupado:
+        ordem_contratos.append("__sem_contrato__")
+
+    resultado: list[dict] = []
+    for cid in ordem_contratos:
+        if cid == "__sem_contrato__":
+            label = "Sem contrato vinculado"
+            tipo_c = "-"
+            num_c = "S/N"
+            val_c = 0.0
+        else:
+            c = mapa_contratos[cid]
+            tipo_c = c.get("tipo_contrato") or "Contrato"
+            num_c = c.get("numero_contrato") or "S/N"
+            label = f"{tipo_c} - {num_c}"
+            val_c = round(float(c.get("valor_contrato") or 0.0), 2)
+
+        bms_lista: list[dict] = []
+        for num_norm, regs in agrupado.get(cid, {}).items():
+            inits = sorted(str(r["periodo_inicio"])[:10] for r in regs if r.get("periodo_inicio"))
+            fims = sorted(str(r["periodo_fim"])[:10] for r in regs if r.get("periodo_fim"))
+            p_ini = inits[0] if inits else ""
+            p_fim = fims[-1] if fims else ""
+            pares = {
+                (str(r.get("periodo_inicio") or "")[:10], str(r.get("periodo_fim") or "")[:10])
+                for r in regs
+            }
+            if p_ini and p_fim:
+                periodo_txt = f"{_fmt_data_br(p_ini)} a {_fmt_data_br(p_fim)}"
+            elif p_ini or p_fim:
+                periodo_txt = _fmt_data_br(p_ini or p_fim)
+            else:
+                periodo_txt = "-"
+
+            val_bm = round(sum(float(r.get("valor_medido") or 0.0) for r in regs), 2)
+            bms_lista.append({
+                "numero_bm": num_norm,
+                "periodo_inicio_iso": p_ini,
+                "periodo_fim_iso": p_fim,
+                "periodo": periodo_txt,
+                "periodos_distintos": len(pares) > 1,
+                "qtd_itens": len(regs),
+                "valor_bm": val_bm,
+            })
+
+        bms_lista.sort(
+            key=lambda x: (
+                x["periodo_inicio_iso"] or "9999-12-31",
+                tuple(int(n) for n in re.findall(r"\d+", x["numero_bm"])) or (999999,),
+                x["numero_bm"],
+            )
+        )
+
+        acum = 0.0
+        sigs: dict[str, set[str]] = {}
+        bms_periodos_div: list[str] = []
+
+        for item in bms_lista:
+            acum = round(acum + item["valor_bm"], 2)
+            item["acumulado"] = acum
+            item["perc_contrato"] = round((item["valor_bm"] / val_c) * 100.0, 4) if val_c > 0 else 0.0
+            item["perc_acumulado"] = round((acum / val_c) * 100.0, 4) if val_c > 0 else 0.0
+            item["saldo"] = round(val_c - acum, 2) if val_c > 0 else 0.0
+
+            sig = re.sub(r"\d+", lambda m: str(int(m.group())), re.sub(r"[\s\-_]+", "", item["numero_bm"]))
+            sigs.setdefault(sig, set()).add(item["numero_bm"])
+            if item["periodos_distintos"]:
+                bms_periodos_div.append(item["numero_bm"])
+
+        alertas_bm: list[str] = []
+        for variantes in sigs.values():
+            if len(variantes) > 1:
+                alertas_bm.append(
+                    f"Possível variação de grafia no mesmo contrato: {', '.join(sorted(variantes))}. "
+                    "Padronize em 'Editar ou Excluir Lançamento de BM' para consolidar numa única linha."
+                )
+        if bms_periodos_div:
+            alertas_bm.append(
+                f"Itens com períodos distintos no mesmo boletim: {', '.join(bms_periodos_div)} "
+                "(exibido do menor início ao maior término)."
+            )
+
+        total_medido = round(acum, 2)
+        perc_total = round((total_medido / val_c) * 100.0, 4) if val_c > 0 else 0.0
+        saldo_contrato = round(val_c - total_medido, 2) if val_c > 0 else 0.0
+        if val_c > 0 and total_medido > val_c + 0.01:
+            alertas_bm.append(
+                f"A soma dos BMs ultrapassa o valor contratado em {_fmt_moeda(total_medido - val_c)}."
+            )
+
+        resultado.append({
+            "contrato_id": cid,
+            "contrato_label": label,
+            "tipo_contrato": tipo_c,
+            "numero_contrato": num_c,
+            "valor_contrato": val_c,
+            "total_medido": total_medido,
+            "perc_total": perc_total,
+            "saldo_contrato": saldo_contrato,
+            "qtd_bms": len(bms_lista),
+            "qtd_lancamentos": sum(x["qtd_itens"] for x in bms_lista),
+            "bms": bms_lista,
+            "alertas_bm": alertas_bm,
+        })
+
+    return resultado
+
+
+def criar_grafico_barras_bms_plotly(grupo_contrato: dict) -> go.Figure:
+    bms = grupo_contrato.get("bms") or []
+    tem_val_cont = float(grupo_contrato.get("valor_contrato") or 0.0) > 0
+    xs = [b["numero_bm"] for b in bms]
+    ys = [b["valor_bm"] for b in bms]
+
+    if tem_val_cont and len(bms) <= 10:
+        textos = [f"{_fmt_moeda_curta(b['valor_bm'])}<br>({_fmt_perc(b['perc_contrato'])})" for b in bms]
+    else:
+        textos = [_fmt_moeda_curta(b["valor_bm"]) for b in bms]
+
+    customdata = [
+        [
+            b["periodo"],
+            b["qtd_itens"],
+            _fmt_moeda(b["valor_bm"]),
+            _fmt_perc(b["perc_contrato"]) if tem_val_cont else "-",
+            _fmt_moeda(b["acumulado"]),
+            _fmt_perc(b["perc_acumulado"]) if tem_val_cont else "-",
+            _fmt_moeda(b["saldo"]) if tem_val_cont else "-",
+        ]
+        for b in bms
+    ]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=xs,
+                y=ys,
+                text=textos,
+                textposition="outside",
+                cliponaxis=False,
+                marker_color="#3B82F6",
+                customdata=customdata,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "Período: %{customdata[0]}<br>"
+                    "Itens lançados: %{customdata[1]}<br>"
+                    "Valor do BM: %{customdata[2]}<br>"
+                    "% do Contrato: %{customdata[3]}<br>"
+                    "Acumulado: %{customdata[4]} (%{customdata[5]})<br>"
+                    "Saldo do Contrato: %{customdata[6]}"
+                    "<extra></extra>"
+                ),
+            )
+        ]
+    )
+    max_y = max(ys) if ys else 0.0
+    fig.update_layout(
+        title=dict(text=f"Valor Medido por BM - {grupo_contrato['contrato_label']}", font=dict(size=14)),
+        xaxis=dict(title="Boletim de Medição", type="category", categoryorder="array", categoryarray=xs),
+        yaxis=dict(
+            title="Valor do BM (R$)",
+            tickprefix="R$ ",
+            tickformat=",.0f",
+            range=[0, max_y * 1.26] if max_y > 0 else None,
+        ),
+        separators=",.",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=20, r=20, t=55, b=40),
+        height=370,
+        bargap=0.35,
+        showlegend=False,
+    )
+    return fig
 
 
 def _medido_meta(meta_id: str, bms_emp: list[dict]) -> float:
@@ -239,37 +472,110 @@ def renderizar_modulo_medicoes(
                 }
             )
 
-        st.subheader("Histórico de Boletins de Medição")
+        st.subheader("Resumo de Boletins de Medição por Contrato")
+        grupos_bms = consolidar_bms_por_contrato(contratos_emp, metas_emp, submetas_emp, bms_emp)
+
         if not bms_emp:
             st.info("Nenhum boletim de medição lançado até o momento.")
         else:
-            mapa_metas_nome = {m["id"]: f"{m.get('codigo_meta') or ''} - {m['descricao']}".strip(" -") for m in metas_emp}
-            mapa_subs_nome = {s["id"]: f"{s.get('codigo_submeta') or ''} - {s['descricao']}".strip(" -") for s in submetas_emp}
-            mapa_subs_unid = {s["id"]: s.get("unidade") for s in submetas_emp}
-            mapa_metas_unid = {m["id"]: m.get("unidade") for m in metas_emp}
+            grupos_exibir = grupos_bms
+            if len(grupos_bms) > 1:
+                mapa_filtro_g = {"Todos os contratos": None}
+                for _g in grupos_bms:
+                    mapa_filtro_g[_g["contrato_label"]] = _g["contrato_id"]
+                escolha_g = st.selectbox(
+                    "Filtrar resumo de BMs por contrato:",
+                    list(mapa_filtro_g.keys()),
+                    key=f"filtro_resumo_bm_cont_{emp_atual['id']}",
+                )
+                cid_filtro = mapa_filtro_g[escolha_g]
+                if cid_filtro is not None:
+                    grupos_exibir = [_g for _g in grupos_bms if _g["contrato_id"] == cid_filtro]
 
-            linhas_bm = []
-            for b in bms_emp:
-                unid_b = mapa_subs_unid.get(b.get("submeta_id")) if b.get("submeta_id") else mapa_metas_unid.get(b.get("meta_id"))
-                linhas_bm.append({
-                    "Nº BM": b["numero_bm"],
-                    "Meta": mapa_metas_nome.get(b.get("meta_id"), "-"),
-                    "Submeta": mapa_subs_nome.get(b.get("submeta_id"), "Direto na Meta"),
-                    "Período": f"{b['periodo_inicio']} a {b['periodo_fim']}",
-                    "Qtd. Medida": _fmt_qtd(b.get("quantidade_medida"), unid_b),
-                    "Valor Medido (R$)": float(b["valor_medido"]),
-                    "Percentual Item (%)": float(b["percentual_executado"])
-                })
+            for g in grupos_exibir:
+                tem_vc = g["valor_contrato"] > 0
+                st.markdown(f"#### {g['contrato_label']}")
+                bk1, bk2, bk3, bk4 = st.columns(4)
+                bk1.metric("Valor do Contrato", _fmt_moeda(g["valor_contrato"]) if tem_vc else "-")
+                bk2.metric(
+                    "Total Medido",
+                    _fmt_moeda(g["total_medido"]),
+                    f"{g['perc_total']:.2f}% do contrato" if tem_vc else None,
+                )
+                bk3.metric("Saldo a Medir", _fmt_moeda(g["saldo_contrato"]) if tem_vc else "-")
+                bk4.metric("Boletins (BMs)", f"{g['qtd_bms']} BM(s)", f"{g['qtd_lancamentos']} item(ns)")
 
-            st.dataframe(
-                pd.DataFrame(linhas_bm),
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Valor Medido (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
-                    "Percentual Item (%)": st.column_config.NumberColumn(format="%.2f%%")
-                }
-            )
+                for alerta_g in g["alertas_bm"]:
+                    st.warning(alerta_g)
+
+                if not g["bms"]:
+                    st.info("Nenhum boletim de medição lançado para este contrato.")
+                else:
+                    linhas_res = [
+                        {
+                            "Nº BM": b["numero_bm"],
+                            "Período": b["periodo"],
+                            "Itens": b["qtd_itens"],
+                            "Valor do BM (R$)": b["valor_bm"],
+                            "% do Contrato": b["perc_contrato"] if tem_vc else None,
+                            "Acumulado (R$)": b["acumulado"],
+                            "% Acumulado": b["perc_acumulado"] if tem_vc else None,
+                            "Saldo (R$)": b["saldo"] if tem_vc else None,
+                        }
+                        for b in g["bms"]
+                    ]
+                    st.dataframe(
+                        pd.DataFrame(linhas_res),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Itens": st.column_config.NumberColumn(format="%d"),
+                            "Valor do BM (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                            "% do Contrato": st.column_config.NumberColumn(format="%.2f%%"),
+                            "Acumulado (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                            "% Acumulado": st.column_config.NumberColumn(format="%.2f%%"),
+                            "Saldo (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                        },
+                    )
+                    st.plotly_chart(
+                        criar_grafico_barras_bms_plotly(g),
+                        use_container_width=True,
+                        key=f"chart_bm_med_{emp_atual['id']}_{g['contrato_id']}",
+                    )
+
+            with st.expander(f"📋 Ver detalhamento linha a linha dos lançamentos ({len(bms_emp)} registro(s))", expanded=False):
+                mapa_cont_det = {c["id"]: f"{c['tipo_contrato']} - {c.get('numero_contrato') or 'S/N'}" for c in contratos_emp}
+                mapa_metas_obj = {m["id"]: m for m in metas_emp}
+                mapa_metas_nome = {m["id"]: f"{m.get('codigo_meta') or ''} - {m['descricao']}".strip(" -") for m in metas_emp}
+                mapa_subs_nome = {s["id"]: f"{s.get('codigo_submeta') or ''} - {s['descricao']}".strip(" -") for s in submetas_emp}
+                mapa_subs_unid = {s["id"]: s.get("unidade") for s in submetas_emp}
+                mapa_metas_unid = {m["id"]: m.get("unidade") for m in metas_emp}
+
+                linhas_bm = []
+                for b in bms_emp:
+                    m_obj = mapa_metas_obj.get(b.get("meta_id"))
+                    cont_txt = mapa_cont_det.get(m_obj.get("contrato_id"), "Sem contrato vinculado") if m_obj else "Sem contrato vinculado"
+                    unid_b = mapa_subs_unid.get(b.get("submeta_id")) if b.get("submeta_id") else mapa_metas_unid.get(b.get("meta_id"))
+                    linhas_bm.append({
+                        "Contrato": cont_txt,
+                        "Nº BM": _normalizar_numero_bm(b.get("numero_bm")),
+                        "Meta": mapa_metas_nome.get(b.get("meta_id"), "-"),
+                        "Submeta": mapa_subs_nome.get(b.get("submeta_id"), "Direto na Meta"),
+                        "Período": f"{_fmt_data_br(b.get('periodo_inicio'))} a {_fmt_data_br(b.get('periodo_fim'))}",
+                        "Qtd. Medida": _fmt_qtd(b.get("quantidade_medida"), unid_b),
+                        "Valor Medido (R$)": float(b["valor_medido"]),
+                        "Percentual Item (%)": float(b["percentual_executado"]),
+                    })
+
+                st.dataframe(
+                    pd.DataFrame(linhas_bm),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Valor Medido (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                        "Percentual Item (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                    },
+                )
 
     if pode_editar_atual:
         aba_visao, aba_meta, aba_submeta, aba_bm, aba_editar, aba_desmembrar, aba_reajuste = st.tabs([
