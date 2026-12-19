@@ -10,6 +10,7 @@ from regras_negocio import (
 from modulo_carteira import renderizar_carteira_e_mapa
 from modulo_medicoes import renderizar_modulo_medicoes
 from modulo_graficos import renderizar_modulo_graficos
+from modulo_briefing import renderizar_modulo_briefing
 from modulo_usuarios import renderizar_modulo_usuarios
 
 st.set_page_config(
@@ -150,7 +151,8 @@ with st.sidebar:
     opcoes_menu = [
         "📋 Empreendimentos & Contratos",
         "📐 Metas, Submetas & Medições",
-        "📈 Curva S & Cronograma (Gantt)"
+        "📈 Curva S & Cronograma (Gantt)",
+        "📄 Briefing do Empreendimento",
     ]
     if eh_master:
         opcoes_menu.append("👥 Gestão de Usuários")
@@ -181,7 +183,14 @@ if pagina == "📐 Metas, Submetas & Medições":
     )
     st.stop()
 
-if pagina == "📈 Curva S & Cronograma (Gantt)":
+if pagina == "📄 Briefing do Empreendimento":
+    renderizar_modulo_briefing(
+        supabase, empreendimentos, contratos,
+        perfil_usuario=perfil_usuario,
+        empreendimentos_permitidos=empreendimentos_permitidos,
+        usuario_email=usuario_email
+    )
+elif pagina == "📈 Curva S & Cronograma (Gantt)":
     renderizar_modulo_graficos(
         supabase, empreendimentos, contratos,
         perfil_usuario=perfil_usuario,
