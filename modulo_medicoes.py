@@ -36,6 +36,61 @@ def _qtd_medida_item(item: dict, bms_emp: list[dict], eh_submeta: bool) -> float
     return round(total_qtd, 4)
 
 
+def _alocado_no_contrato(
+    contrato_id: str,
+    metas_emp: list[dict],
+    submetas_emp: list[dict],
+    ignorar_submeta_id: str | None = None
+) -> float:
+    total = 0.0
+    for m in metas_emp:
+        if m.get("contrato_id") != contrato_id:
+            continue
+        subs_m = [s for s in submetas_emp if s.get("meta_id") == m["id"]]
+        if subs_m:
+            total += sum(float(s.get("valor_submeta") or 0.0) for s in subs_m if s["id"] != ignorar_submeta_id)
+        else:
+            total += float(m.get("valor_meta") or 0.0)
+    return round(total, 2)
+
+
+def _recalcular_meta(supabase: Client, meta_id: str, usuario_email: str = "") -> dict | None:
+    resp_s = supabase.table("submetas").select("valor_submeta, data_inicio, data_fim").eq("meta_id", meta_id).execute()
+    subs = resp_s.data or []
+    resp_m = supabase.table("metas").select("valor_meta, data_inicio, data_fim").eq("id", meta_id).execute()
+    m_atual = (resp_m.data or [None])[0]
+    if not m_atual:
+        return None
+
+    if subs:
+        novo_valor = round(sum(float(s.get("valor_submeta") or 0.0) for s in subs), 2)
+        inits = [str(s["data_inicio"])[:10] for s in subs if s.get("data_inicio")]
+        fims = [str(s["data_fim"])[:10] for s in subs if s.get("data_fim")]
+        nova_ini = min(inits) if inits else str(m_atual.get("data_inicio") or date.today().isoformat())[:10]
+        nova_fim = max(fims) if fims else str(m_atual.get("data_fim") or date.today().isoformat())[:10]
+    else:
+        novo_valor = 0.0
+        nova_ini = str(m_atual.get("data_inicio") or date.today().isoformat())[:10]
+        nova_fim = str(m_atual.get("data_fim") or date.today().isoformat())[:10]
+
+    payload = {
+        "valor_meta": novo_valor,
+        "data_inicio": nova_ini,
+        "data_fim": nova_fim,
+        "atualizado_por": usuario_email,
+    }
+    valor_mudou = abs(float(m_atual.get("valor_meta") or 0.0) - novo_valor) > 0.01
+    datas_mudaram = (
+        str(m_atual.get("data_inicio") or "")[:10] != nova_ini
+        or str(m_atual.get("data_fim") or "")[:10] != nova_fim
+    )
+    if valor_mudou or datas_mudaram:
+        payload["distribuicao_anual"] = None
+
+    supabase.table("metas").update(payload).eq("id", meta_id).execute()
+    return payload
+
+
 def renderizar_modulo_medicoes(
     supabase: Client,
     empreendimentos: list[dict],
@@ -97,6 +152,32 @@ def renderizar_modulo_medicoes(
         if not metas_emp:
             st.info("Nenhuma meta cadastrada para este empreendimento ainda.")
         else:
+            metas_divergentes = []
+            for _m_chk in metas_emp:
+                _subs_chk = [s for s in submetas_emp if s.get("meta_id") == _m_chk["id"]]
+                if _subs_chk:
+                    _soma_chk = round(sum(float(s.get("valor_submeta") or 0.0) for s in _subs_chk), 2)
+                    _inits = [str(s["data_inicio"])[:10] for s in _subs_chk if s.get("data_inicio")]
+                    _fims = [str(s["data_fim"])[:10] for s in _subs_chk if s.get("data_fim")]
+                    _ini_chk = min(_inits) if _inits else str(_m_chk.get("data_inicio") or "")[:10]
+                    _fim_chk = max(_fims) if _fims else str(_m_chk.get("data_fim") or "")[:10]
+                    if (
+                        abs(float(_m_chk.get("valor_meta") or 0.0) - _soma_chk) > 0.01
+                        or str(_m_chk.get("data_inicio") or "")[:10] != _ini_chk
+                        or str(_m_chk.get("data_fim") or "")[:10] != _fim_chk
+                    ):
+                        metas_divergentes.append(_m_chk)
+            if metas_divergentes and pode_editar_atual:
+                st.warning(
+                    f"⚠️ {len(metas_divergentes)} meta(s) com valor ou período diferente das suas submetas. "
+                    "Clique abaixo para sincronizar (metas alteradas terão a distribuição anual da Curva S reiniciada)."
+                )
+                if st.button("🔄 Sincronizar Metas com suas Submetas", key="btn_sync_metas_eap"):
+                    for _m_sync in metas_divergentes:
+                        _recalcular_meta(supabase, _m_sync["id"], usuario_email)
+                    st.success("Metas sincronizadas com sucesso!")
+                    st.rerun()
+
             mapa_contratos = {
                 c["id"]: f"{c['tipo_contrato']} ({c.get('numero_contrato') or 'S/N'})"
                 for c in contratos_emp
@@ -121,7 +202,7 @@ def renderizar_modulo_medicoes(
                     "Saldo a Medir (R$)": saldo_meta,
                     "Execução (%)": perc_meta,
                     "Contrato": mapa_contratos.get(m["contrato_id"], "-"),
-                    "Período": f"{m['data_inicio']} a {m['data_fim']}"
+                    "Período": f"{m['data_inicio']} a {m['data_fim']}" if (subs_da_meta or val_meta > 0) else "Aguardando submetas"
                 })
 
                 for s in subs_da_meta:
@@ -204,54 +285,49 @@ def renderizar_modulo_medicoes(
                 for c in contratos_emp
             }
             cont_sel = opcoes_cont[st.selectbox("Contrato Vinculado *", list(opcoes_cont.keys()), key="sel_cont_nova_meta")]
-            soma_metas_cont = sum(float(m["valor_meta"]) for m in metas_emp if m.get("contrato_id") == cont_sel["id"])
-            saldo_cont_alocar = max(float(cont_sel["valor_contrato"]) - soma_metas_cont, 0.0)
-            st.caption(f"Saldo do contrato disponível para novas metas: **{_fmt_moeda(saldo_cont_alocar)}**")
+            alocado_cont = _alocado_no_contrato(cont_sel["id"], metas_emp, submetas_emp)
+            saldo_cont_alocar = max(float(cont_sel["valor_contrato"]) - alocado_cont, 0.0)
+            st.caption(
+                f"Valor do contrato: **{_fmt_moeda(float(cont_sel['valor_contrato']))}** | "
+                f"Já alocado (submetas): **{_fmt_moeda(alocado_cont)}** | "
+                f"Saldo disponível no contrato: **{_fmt_moeda(saldo_cont_alocar)}**"
+            )
 
             st.subheader("Cadastrar Meta no Contrato")
+            st.info(
+                "💡 O **valor total**, a **data de início** e a **data de término** da meta serão preenchidos "
+                "automaticamente pelas suas submetas (soma dos valores, menor data de início e maior data de término)."
+            )
             mc1, mc2 = st.columns([1, 4])
             codigo_meta = mc1.text_input("Código", placeholder="Ex: 1 ou M1", key="nm_cod")
             descricao_meta = mc2.text_input("Descrição da Meta *", key="nm_desc")
 
-            mq1, mq2, mq3, mq4 = st.columns([1, 1.5, 1.8, 2])
-            unid_meta = mq1.text_input("Unidade", placeholder="Ex: vb, m², m³", key="nm_unid")
-            qtd_meta = mq2.number_input("Quantidade", min_value=0.0, step=1.0, format="%.4f", key="nm_qtd")
-            pu_meta = mq3.number_input("Preço Unitário (R$)", min_value=0.0, step=10.0, format="%.4f", key="nm_pu")
-
-            usa_calc_meta = (qtd_meta > 0 and pu_meta > 0)
-            if usa_calc_meta:
-                valor_meta = round(qtd_meta * pu_meta, 2)
-                mq4.metric("Valor Total (Qtd × Unit.)", _fmt_moeda(valor_meta))
-            else:
-                valor_meta = mq4.number_input("Valor Total da Meta (R$) *", min_value=0.0, step=1000.0, format="%.2f", key="nm_val_manual")
-
-            md1, md2 = st.columns(2)
-            inicio_meta = md1.date_input("Data de Início *", value=date.today(), format="DD/MM/YYYY", key="nm_ini")
-            fim_meta = md2.date_input("Data de Término *", value=date.today(), format="DD/MM/YYYY", key="nm_fim")
-
             if st.button("Salvar Meta", type="primary", key="btn_salvar_meta"):
-                if not descricao_meta.strip() or valor_meta <= 0:
-                    st.warning("Informe a **Descrição** e um **Valor Total** maior que zero.")
-                elif fim_meta < inicio_meta:
-                    st.warning("A **Data de Término** não pode ser anterior à **Data de Início**.")
-                elif valor_meta > saldo_cont_alocar + 0.01:
-                    st.error(f"O valor da meta ultrapassa o saldo disponível no contrato ({_fmt_moeda(saldo_cont_alocar)}).")
+                if not descricao_meta.strip():
+                    st.warning("Informe a **Descrição** da meta.")
                 else:
-                    supabase.table("metas").insert({
-                        "contrato_id": cont_sel["id"],
-                        "codigo_meta": codigo_meta.strip() or None,
-                        "descricao": descricao_meta.strip(),
-                        "unidade": unid_meta.strip() or None,
-                        "quantidade": round(qtd_meta, 4) if qtd_meta > 0 else None,
-                        "preco_unitario": round(pu_meta, 4) if pu_meta > 0 else None,
-                        "data_inicio": inicio_meta.isoformat(),
-                        "data_fim": fim_meta.isoformat(),
-                        "valor_meta": round(valor_meta, 2),
-                        "criado_por": usuario_email,
-                        "atualizado_por": usuario_email
-                    }).execute()
-                    st.success("Meta cadastrada com sucesso!")
-                    st.rerun()
+                    hoje_iso = date.today().isoformat()
+                    try:
+                        supabase.table("metas").insert({
+                            "contrato_id": cont_sel["id"],
+                            "codigo_meta": codigo_meta.strip() or None,
+                            "descricao": descricao_meta.strip(),
+                            "unidade": None,
+                            "quantidade": None,
+                            "preco_unitario": None,
+                            "data_inicio": hoje_iso,
+                            "data_fim": hoje_iso,
+                            "valor_meta": 0.0,
+                            "criado_por": usuario_email,
+                            "atualizado_por": usuario_email
+                        }).execute()
+                        st.success("Meta cadastrada! Agora adicione as submetas na aba **🧩 Nova Submeta** para compor o valor e o período automaticamente.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(
+                            f"Não foi possível salvar a meta com valor inicial R$ 0,00 ({exc}). "
+                            "Se houver restrição CHECK (valor_meta > 0) na tabela 'metas' no Supabase, altere para >= 0."
+                        )
 
         with aba_submeta:
             if not metas_emp:
@@ -262,9 +338,15 @@ def renderizar_modulo_medicoes(
                     for m in metas_emp
                 }
                 meta_sel = opcoes_metas[st.selectbox("Meta Principal *", list(opcoes_metas.keys()), key="sel_meta_nova_sub")]
+                cont_sel_sub = next((c for c in contratos_emp if c["id"] == meta_sel["contrato_id"]), None)
                 soma_subs_exist = sum(float(s["valor_submeta"]) for s in submetas_emp if s.get("meta_id") == meta_sel["id"])
-                saldo_meta_alocar = max(float(meta_sel["valor_meta"]) - soma_subs_exist, 0.0)
-                st.caption(f"Saldo da meta disponível para novas submetas: **{_fmt_moeda(saldo_meta_alocar)}**")
+                alocado_cont_sub = _alocado_no_contrato(meta_sel["contrato_id"], metas_emp, submetas_emp)
+                saldo_cont_sub = max(float(cont_sel_sub["valor_contrato"]) - alocado_cont_sub, 0.0) if cont_sel_sub else 0.0
+
+                st.caption(
+                    f"Valor atual da meta (soma das submetas): **{_fmt_moeda(soma_subs_exist)}** | "
+                    f"Saldo disponível no contrato para novas submetas: **{_fmt_moeda(saldo_cont_sub)}**"
+                )
 
                 st.subheader("Detalhar Submeta")
                 sc1, sc2 = st.columns([1, 4])
@@ -283,17 +365,19 @@ def renderizar_modulo_medicoes(
                 else:
                     valor_sub = sq4.number_input("Valor Total da Submeta (R$) *", min_value=0.0, step=1000.0, format="%.2f", key="ns_val_manual")
 
+                ini_def_sub = date.fromisoformat(str(meta_sel["data_inicio"])[:10]) if meta_sel.get("data_inicio") else date.today()
+                fim_def_sub = date.fromisoformat(str(meta_sel["data_fim"])[:10]) if meta_sel.get("data_fim") else date.today()
                 sd1, sd2 = st.columns(2)
-                inicio_sub = sd1.date_input("Data de Início *", value=date.fromisoformat(meta_sel["data_inicio"]), format="DD/MM/YYYY", key="ns_ini")
-                fim_sub = sd2.date_input("Data de Término *", value=date.fromisoformat(meta_sel["data_fim"]), format="DD/MM/YYYY", key="ns_fim")
+                inicio_sub = sd1.date_input("Data de Início *", value=ini_def_sub, format="DD/MM/YYYY", key="ns_ini")
+                fim_sub = sd2.date_input("Data de Término *", value=fim_def_sub, format="DD/MM/YYYY", key="ns_fim")
 
                 if st.button("Salvar Submeta", type="primary", key="btn_salvar_submeta"):
                     if not descricao_sub.strip() or valor_sub <= 0:
                         st.warning("Informe a **Descrição** e um **Valor Total** maior que zero.")
                     elif fim_sub < inicio_sub:
                         st.warning("A **Data de Término** não pode ser anterior à **Data de Início**.")
-                    elif valor_sub > saldo_meta_alocar + 0.01:
-                        st.error(f"O valor da submeta ultrapassa o saldo disponível da meta ({_fmt_moeda(saldo_meta_alocar)}).")
+                    elif cont_sel_sub and valor_sub > saldo_cont_sub + 0.01:
+                        st.error(f"O valor da submeta ultrapassa o saldo disponível no contrato ({_fmt_moeda(saldo_cont_sub)}).")
                     else:
                         supabase.table("submetas").insert({
                             "meta_id": meta_sel["id"],
@@ -308,7 +392,11 @@ def renderizar_modulo_medicoes(
                             "criado_por": usuario_email,
                             "atualizado_por": usuario_email
                         }).execute()
-                        st.success("Submeta cadastrada com sucesso!")
+                        res_m = _recalcular_meta(supabase, meta_sel["id"], usuario_email)
+                        if res_m:
+                            st.success(f"Submeta cadastrada! Meta atualizada para **{_fmt_moeda(res_m['valor_meta'])}** ({res_m['data_inicio']} a {res_m['data_fim']}).")
+                        else:
+                            st.success("Submeta cadastrada com sucesso!")
                         st.rerun()
 
         with aba_bm:
@@ -566,69 +654,108 @@ def renderizar_modulo_medicoes(
                     }
                     m_ed = opcoes_m_ed[st.selectbox("Selecione a Meta:", list(opcoes_m_ed.keys()), key="sel_meta_editar")]
 
+                    subs_da_meta = [s for s in submetas_emp if s.get("meta_id") == m_ed["id"]]
                     val_m_atual = float(m_ed["valor_meta"])
                     med_m_atual = _medido_meta(m_ed["id"], bms_emp)
-                    soma_subs_m = sum(float(s["valor_submeta"]) for s in submetas_emp if s.get("meta_id") == m_ed["id"])
-                    piso_m = max(med_m_atual, soma_subs_m)
 
-                    cont_da_meta = next((c for c in contratos_emp if c["id"] == m_ed["contrato_id"]), None)
-                    outras_metas_cont = sum(
-                        float(m["valor_meta"]) for m in metas_emp
-                        if m.get("contrato_id") == m_ed["contrato_id"] and m["id"] != m_ed["id"]
-                    )
-                    teto_m = (float(cont_da_meta["valor_contrato"]) - outras_metas_cont) if cont_da_meta else val_m_atual
-
-                    em1, em2, em3, em4 = st.columns(4)
-                    em1.metric("Valor Atual", _fmt_moeda(val_m_atual))
-                    em2.metric("Já Medido (BMs)", _fmt_moeda(med_m_atual))
-                    em3.metric("Piso Mínimo Permitido", _fmt_moeda(piso_m))
-                    em4.metric("Teto no Contrato", _fmt_moeda(max(teto_m, val_m_atual)))
-
-                    ec1, ec2 = st.columns([1, 4])
-                    ed_cod_m = ec1.text_input("Código", value=m_ed.get("codigo_meta") or "", key=f"ed_cod_m_{m_ed['id']}")
-                    ed_desc_m = ec2.text_input("Descrição da Meta *", value=m_ed["descricao"], key=f"ed_desc_m_{m_ed['id']}")
-
-                    eq1, eq2, eq3, eq4 = st.columns([1, 1.5, 1.8, 2])
-                    ed_unid_m = eq1.text_input("Unidade", value=m_ed.get("unidade") or "", key=f"ed_unid_m_{m_ed['id']}")
-                    ed_qtd_m = eq2.number_input("Quantidade", min_value=0.0, value=float(m_ed.get("quantidade") or 0.0), step=1.0, format="%.4f", key=f"ed_qtd_m_{m_ed['id']}")
-                    ed_pu_m = eq3.number_input("Preço Unitário (R$)", min_value=0.0, value=float(m_ed.get("preco_unitario") or 0.0), step=10.0, format="%.4f", key=f"ed_pu_m_{m_ed['id']}")
-
-                    if ed_qtd_m > 0 and ed_pu_m > 0:
-                        ed_val_m = round(ed_qtd_m * ed_pu_m, 2)
-                        eq4.metric("Valor Total (Qtd × Unit.)", _fmt_moeda(ed_val_m))
-                    else:
-                        ed_val_m = eq4.number_input("Valor Total da Meta (R$) *", min_value=0.0, value=val_m_atual, step=1000.0, format="%.2f", key=f"ed_val_m_{m_ed['id']}")
-
-                    ed_d1, ed_d2 = st.columns(2)
-                    ed_ini_m = ed_d1.date_input("Data de Início *", value=date.fromisoformat(m_ed["data_inicio"]), format="DD/MM/YYYY", key=f"ed_ini_m_{m_ed['id']}")
-                    ed_fim_m = ed_d2.date_input("Data de Término *", value=date.fromisoformat(m_ed["data_fim"]), format="DD/MM/YYYY", key=f"ed_fim_m_{m_ed['id']}")
-
-                    if st.button("Salvar Alterações da Meta", type="primary", key=f"btn_ed_m_{m_ed['id']}"):
-                        if not ed_desc_m.strip() or ed_val_m <= 0:
-                            st.warning("Informe a **Descrição** e um **Valor Total** maior que zero.")
-                        elif ed_fim_m < ed_ini_m:
-                            st.warning("A **Data de Término** não pode ser anterior à **Data de Início**.")
-                        elif ed_val_m < piso_m - 0.01:
-                            st.error(f"O valor não pode ser inferior ao já medido ou soma das submetas ({_fmt_moeda(piso_m)}).")
-                        elif ed_val_m > teto_m + 0.01:
-                            st.error(f"O valor ultrapassa o teto disponível no contrato ({_fmt_moeda(teto_m)}).")
+                    if subs_da_meta or med_m_atual <= 0.01:
+                        if subs_da_meta:
+                            val_auto = round(sum(float(s.get("valor_submeta") or 0.0) for s in subs_da_meta), 2)
+                            inits_m = [str(s["data_inicio"])[:10] for s in subs_da_meta if s.get("data_inicio")]
+                            fims_m = [str(s["data_fim"])[:10] for s in subs_da_meta if s.get("data_fim")]
+                            ini_txt = date.fromisoformat(min(inits_m)).strftime("%d/%m/%Y") if inits_m else "-"
+                            fim_txt = date.fromisoformat(max(fims_m)).strftime("%d/%m/%Y") if fims_m else "-"
+                            st.info("💡 Valor total e período desta meta são calculados automaticamente pelas suas submetas. Para alterá-los, edite a submeta correspondente.")
                         else:
-                            payload_m = {
-                                "codigo_meta": ed_cod_m.strip() or None,
-                                "descricao": ed_desc_m.strip(),
-                                "unidade": ed_unid_m.strip() or None,
-                                "quantidade": round(ed_qtd_m, 4) if ed_qtd_m > 0 else None,
-                                "preco_unitario": round(ed_pu_m, 4) if ed_pu_m > 0 else None,
-                                "data_inicio": ed_ini_m.isoformat(),
-                                "data_fim": ed_fim_m.isoformat(),
-                                "valor_meta": round(ed_val_m, 2),
-                                "atualizado_por": usuario_email
-                            }
-                            if abs(ed_val_m - val_m_atual) > 0.01:
-                                payload_m["distribuicao_anual"] = None
-                            supabase.table("metas").update(payload_m).eq("id", m_ed["id"]).execute()
-                            st.success("Meta atualizada com sucesso!")
-                            st.rerun()
+                            val_auto = val_m_atual
+                            ini_txt = "-"
+                            fim_txt = "-"
+                            st.info("💡 Esta meta ainda não possui submetas. O valor e as datas serão preenchidos automaticamente ao adicionar submetas.")
+
+                        em1, em2, em3, em4 = st.columns(4)
+                        em1.metric("Valor Total (Auto)", _fmt_moeda(val_auto))
+                        em2.metric("Já Medido (BMs)", _fmt_moeda(med_m_atual))
+                        em3.metric("Início (Auto)", ini_txt)
+                        em4.metric("Término (Auto)", fim_txt)
+
+                        ec1, ec2 = st.columns([1, 4])
+                        ed_cod_m = ec1.text_input("Código", value=m_ed.get("codigo_meta") or "", key=f"ed_cod_m_{m_ed['id']}")
+                        ed_desc_m = ec2.text_input("Descrição da Meta *", value=m_ed["descricao"], key=f"ed_desc_m_{m_ed['id']}")
+
+                        if st.button("Salvar Alterações da Meta", type="primary", key=f"btn_ed_m_{m_ed['id']}"):
+                            if not ed_desc_m.strip():
+                                st.warning("Informe a **Descrição** da meta.")
+                            else:
+                                supabase.table("metas").update({
+                                    "codigo_meta": ed_cod_m.strip() or None,
+                                    "descricao": ed_desc_m.strip(),
+                                    "atualizado_por": usuario_email
+                                }).eq("id", m_ed["id"]).execute()
+                                if subs_da_meta:
+                                    _recalcular_meta(supabase, m_ed["id"], usuario_email)
+                                st.success("Meta atualizada com sucesso!")
+                                st.rerun()
+                    else:
+                        st.caption("Meta legada sem submetas e com BMs lançados diretamente: edição manual mantida.")
+                        cont_da_meta = next((c for c in contratos_emp if c["id"] == m_ed["contrato_id"]), None)
+                        total_outros_cont_m = sum(
+                            (sum(float(s["valor_submeta"]) for s in submetas_emp if s.get("meta_id") == m["id"])
+                             if any(s.get("meta_id") == m["id"] for s in submetas_emp) else float(m["valor_meta"]))
+                            for m in metas_emp
+                            if m.get("contrato_id") == m_ed["contrato_id"] and m["id"] != m_ed["id"]
+                        )
+                        teto_m = (float(cont_da_meta["valor_contrato"]) - total_outros_cont_m) if cont_da_meta else val_m_atual
+
+                        em1, em2, em3 = st.columns(3)
+                        em1.metric("Valor Atual", _fmt_moeda(val_m_atual))
+                        em2.metric("Já Medido (BMs)", _fmt_moeda(med_m_atual))
+                        em3.metric("Teto no Contrato", _fmt_moeda(max(teto_m, val_m_atual)))
+
+                        ec1, ec2 = st.columns([1, 4])
+                        ed_cod_m = ec1.text_input("Código", value=m_ed.get("codigo_meta") or "", key=f"ed_cod_m_{m_ed['id']}")
+                        ed_desc_m = ec2.text_input("Descrição da Meta *", value=m_ed["descricao"], key=f"ed_desc_m_{m_ed['id']}")
+
+                        eq1, eq2, eq3, eq4 = st.columns([1, 1.5, 1.8, 2])
+                        ed_unid_m = eq1.text_input("Unidade", value=m_ed.get("unidade") or "", key=f"ed_unid_m_{m_ed['id']}")
+                        ed_qtd_m = eq2.number_input("Quantidade", min_value=0.0, value=float(m_ed.get("quantidade") or 0.0), step=1.0, format="%.4f", key=f"ed_qtd_m_{m_ed['id']}")
+                        ed_pu_m = eq3.number_input("Preço Unitário (R$)", min_value=0.0, value=float(m_ed.get("preco_unitario") or 0.0), step=10.0, format="%.4f", key=f"ed_pu_m_{m_ed['id']}")
+
+                        if ed_qtd_m > 0 and ed_pu_m > 0:
+                            ed_val_m = round(ed_qtd_m * ed_pu_m, 2)
+                            eq4.metric("Valor Total (Qtd × Unit.)", _fmt_moeda(ed_val_m))
+                        else:
+                            ed_val_m = eq4.number_input("Valor Total da Meta (R$) *", min_value=0.0, value=val_m_atual, step=1000.0, format="%.2f", key=f"ed_val_m_{m_ed['id']}")
+
+                        ed_d1, ed_d2 = st.columns(2)
+                        ed_ini_m = ed_d1.date_input("Data de Início *", value=date.fromisoformat(str(m_ed["data_inicio"])[:10]), format="DD/MM/YYYY", key=f"ed_ini_m_{m_ed['id']}")
+                        ed_fim_m = ed_d2.date_input("Data de Término *", value=date.fromisoformat(str(m_ed["data_fim"])[:10]), format="DD/MM/YYYY", key=f"ed_fim_m_{m_ed['id']}")
+
+                        if st.button("Salvar Alterações da Meta", type="primary", key=f"btn_ed_m_{m_ed['id']}"):
+                            if not ed_desc_m.strip() or ed_val_m <= 0:
+                                st.warning("Informe a **Descrição** e um **Valor Total** maior que zero.")
+                            elif ed_fim_m < ed_ini_m:
+                                st.warning("A **Data de Término** não pode ser anterior à **Data de Início**.")
+                            elif ed_val_m < med_m_atual - 0.01:
+                                st.error(f"O valor não pode ser inferior ao já medido ({_fmt_moeda(med_m_atual)}).")
+                            elif ed_val_m > teto_m + 0.01:
+                                st.error(f"O valor ultrapassa o teto disponível no contrato ({_fmt_moeda(teto_m)}).")
+                            else:
+                                payload_m = {
+                                    "codigo_meta": ed_cod_m.strip() or None,
+                                    "descricao": ed_desc_m.strip(),
+                                    "unidade": ed_unid_m.strip() or None,
+                                    "quantidade": round(ed_qtd_m, 4) if ed_qtd_m > 0 else None,
+                                    "preco_unitario": round(ed_pu_m, 4) if ed_pu_m > 0 else None,
+                                    "data_inicio": ed_ini_m.isoformat(),
+                                    "data_fim": ed_fim_m.isoformat(),
+                                    "valor_meta": round(ed_val_m, 2),
+                                    "atualizado_por": usuario_email
+                                }
+                                if abs(ed_val_m - val_m_atual) > 0.01:
+                                    payload_m["distribuicao_anual"] = None
+                                supabase.table("metas").update(payload_m).eq("id", m_ed["id"]).execute()
+                                st.success("Meta atualizada com sucesso!")
+                                st.rerun()
 
                 else:
                     if not submetas_emp:
@@ -647,22 +774,18 @@ def renderizar_modulo_medicoes(
 
                         val_s_atual = float(s_ed["valor_submeta"])
                         med_s_atual = _medido_submeta(s_ed["id"], bms_emp)
-                        soma_outras_subs = sum(float(s["valor_submeta"]) for s in subs_m_pai if s["id"] != s_ed["id"])
-                        val_mpai_atual = float(m_pai["valor_meta"])
-                        teto_s_na_meta = max(val_mpai_atual - soma_outras_subs, val_s_atual)
-
                         cont_mpai = next((c for c in contratos_emp if c["id"] == m_pai["contrato_id"]), None)
-                        outras_metas_cont = sum(
-                            float(m["valor_meta"]) for m in metas_emp
-                            if m.get("contrato_id") == m_pai["contrato_id"] and m["id"] != m_pai["id"]
-                        )
-                        saldo_livre_contrato = max((float(cont_mpai["valor_contrato"]) - outras_metas_cont - val_mpai_atual), 0.0) if cont_mpai else 0.0
+                        total_outros_cont = _alocado_no_contrato(m_pai["contrato_id"], metas_emp, submetas_emp, ignorar_submeta_id=s_ed["id"])
+                        teto_s_contrato = max(float(cont_mpai["valor_contrato"]) - total_outros_cont, 0.0) if cont_mpai else val_s_atual
+                        folga_contrato = max(teto_s_contrato - val_s_atual, 0.0)
 
                         es1, es2, es3, es4 = st.columns(4)
                         es1.metric("Valor Atual Submeta", _fmt_moeda(val_s_atual))
                         es2.metric("Já Medido (BMs)", _fmt_moeda(med_s_atual))
-                        es3.metric("Teto Atual na Meta", _fmt_moeda(teto_s_na_meta))
-                        es4.metric("Folga no Contrato", _fmt_moeda(saldo_livre_contrato))
+                        es3.metric("Teto Máximo no Contrato", _fmt_moeda(teto_s_contrato))
+                        es4.metric("Folga Livre no Contrato", _fmt_moeda(folga_contrato))
+
+                        st.caption("Ao salvar, o valor total e o período (início mais cedo e término mais tarde) da Meta principal serão recalculados automaticamente.")
 
                         esc1, esc2 = st.columns([1, 4])
                         ed_cod_s = esc1.text_input("Código", value=s_ed.get("codigo_submeta") or "", key=f"ed_cod_s_{s_ed['id']}")
@@ -680,29 +803,18 @@ def renderizar_modulo_medicoes(
                             ed_val_s = esq4.number_input("Valor Total da Submeta (R$) *", min_value=0.0, value=val_s_atual, step=1000.0, format="%.2f", key=f"ed_val_s_{s_ed['id']}")
 
                         es_d1, es_d2 = st.columns(2)
-                        ed_ini_s = es_d1.date_input("Data de Início *", value=date.fromisoformat(s_ed["data_inicio"]), format="DD/MM/YYYY", key=f"ed_ini_s_{s_ed['id']}")
-                        ed_fim_s = es_d2.date_input("Data de Término *", value=date.fromisoformat(s_ed["data_fim"]), format="DD/MM/YYYY", key=f"ed_fim_s_{s_ed['id']}")
-
-                        ajustar_meta_pai = st.checkbox(
-                            "Aumentar automaticamente o valor da Meta principal se a nova soma ultrapassar a Meta atual (dentro do contrato)",
-                            value=True,
-                            key=f"chk_aj_mpai_{s_ed['id']}"
-                        )
+                        ed_ini_s = es_d1.date_input("Data de Início *", value=date.fromisoformat(str(s_ed["data_inicio"])[:10]), format="DD/MM/YYYY", key=f"ed_ini_s_{s_ed['id']}")
+                        ed_fim_s = es_d2.date_input("Data de Término *", value=date.fromisoformat(str(s_ed["data_fim"])[:10]), format="DD/MM/YYYY", key=f"ed_fim_s_{s_ed['id']}")
 
                         if st.button("Salvar Alterações da Submeta", type="primary", key=f"btn_ed_s_{s_ed['id']}"):
-                            nova_soma_subs = soma_outras_subs + ed_val_s
-                            excesso_meta = max(nova_soma_subs - val_mpai_atual, 0.0)
-
                             if not ed_desc_s.strip() or ed_val_s <= 0:
                                 st.warning("Informe a **Descrição** e um **Valor Total** maior que zero.")
                             elif ed_fim_s < ed_ini_s:
                                 st.warning("A **Data de Término** não pode ser anterior à **Data de Início**.")
                             elif ed_val_s < med_s_atual - 0.01:
                                 st.error(f"O valor não pode ser menor que o já medido ({_fmt_moeda(med_s_atual)}).")
-                            elif excesso_meta > 0.01 and not ajustar_meta_pai:
-                                st.error("A soma das submetas ultrapassa o valor da Meta principal.")
-                            elif excesso_meta > saldo_livre_contrato + 0.01:
-                                st.error(f"O acréscimo excede o saldo disponível no contrato ({_fmt_moeda(saldo_livre_contrato)}).")
+                            elif cont_mpai and ed_val_s > teto_s_contrato + 0.01:
+                                st.error(f"O valor ultrapassa o teto disponível no contrato ({_fmt_moeda(teto_s_contrato)}).")
                             else:
                                 payload_s = {
                                     "codigo_submeta": ed_cod_s.strip() or None,
@@ -718,15 +830,11 @@ def renderizar_modulo_medicoes(
                                 if abs(ed_val_s - val_s_atual) > 0.01:
                                     payload_s["distribuicao_anual"] = None
                                 supabase.table("submetas").update(payload_s).eq("id", s_ed["id"]).execute()
-
-                                if excesso_meta > 0.01 and ajustar_meta_pai:
-                                    supabase.table("metas").update({
-                                        "valor_meta": round(nova_soma_subs, 2),
-                                        "distribuicao_anual": None,
-                                        "atualizado_por": usuario_email
-                                    }).eq("id", m_pai["id"]).execute()
-
-                                st.success("Submeta atualizada com sucesso!")
+                                res_m = _recalcular_meta(supabase, m_pai["id"], usuario_email)
+                                if res_m:
+                                    st.success(f"Submeta atualizada! Meta recalculada para **{_fmt_moeda(res_m['valor_meta'])}** ({res_m['data_inicio']} a {res_m['data_fim']}).")
+                                else:
+                                    st.success("Submeta atualizada com sucesso!")
                                 st.rerun()
 
         with aba_desmembrar:
@@ -868,6 +976,7 @@ def renderizar_modulo_medicoes(
                                             ins_s_n["preco_unitario"] = pu_s_o
                                             ins_s_n["quantidade"] = round(val_transferir_s / pu_s_o, 4)
                                         supabase.table("submetas").insert(ins_s_n).execute()
+                                        _recalcular_meta(supabase, mp_orig["id"], usuario_email)
                                         st.success("Submeta desmembrada com sucesso!")
                                         st.rerun()
 
@@ -1018,6 +1127,13 @@ def renderizar_modulo_medicoes(
                                     if qtd_m_r > 0:
                                         upd_m["preco_unitario"] = round(novo_v_m / qtd_m_r, 4)
                                     supabase.table("metas").update(upd_m).eq("id", m_obj["id"]).execute()
+
+                                for m_obj, _ in updates_metas_reaj:
+                                    _subs_m_r = [s for s in submetas_emp if s.get("meta_id") == m_obj["id"]]
+                                    if _subs_m_r:
+                                        _soma_orig = sum(float(s["valor_submeta"]) for s in _subs_m_r)
+                                        if abs(float(m_obj["valor_meta"]) - _soma_orig) <= 0.01:
+                                            _recalcular_meta(supabase, m_obj["id"], usuario_email)
 
                                 if ultrapassa_contrato and atualizar_teto_contrato:
                                     supabase.table("contratos").update({"valor_contrato": novo_total_metas_cont, "atualizado_por": usuario_email}).eq("id", cont_reaj["id"]).execute()
